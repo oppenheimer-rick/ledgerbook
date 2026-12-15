@@ -13,6 +13,7 @@
     book: ['SQLite', 'The Book', 'See the real rows, the schema and how each fact connects.'],
     agent: ['Control plane', 'Agent', 'Read the ledger, propose an action, wait for a human decision.'],
     devices: ['Last mile', 'Devices', 'Simulated phones receiving what the outbox worker delivered.'],
+    users: ['Onboarding', 'Users', 'Everyone on LedgerBook (Khata): name, number, date joined and logins.'],
   };
 
   const state = {
@@ -24,7 +25,7 @@
     runs: [], activeRunId: null, agentRun: null, agentDraft: 'Who is overdue, and prepare overdue reminders for them.',
     agentMode: 'scripted', pollingRun: null,
     proposalsAll: [],
-    devices: [], paying: new Set(),
+    devices: [], users: [], paying: new Set(),
     schedule: null, clockFetchedAt: 0,
   };
 
@@ -186,6 +187,8 @@
     const inboxCount = state.devices.reduce((n, d) => n + (d.inbox ? d.inbox.length : 0), 0);
     const inboxEl = $('#nav-inbox');
     inboxEl.hidden = inboxCount === 0; inboxEl.textContent = inboxCount;
+    const usersEl = $('#nav-users');
+    if (usersEl) { usersEl.hidden = state.users.length === 0; usersEl.textContent = state.users.length; }
   }
   async function loadCore() {
     const [portfolio, config, feed, schedule] = await Promise.all([
@@ -201,12 +204,14 @@
     updateSidebar();
   }
   async function loadBadges() {
-    const [pr, dv] = await Promise.all([
+    const [pr, dv, us] = await Promise.all([
       api('/api/proposals?limit=50').catch(() => ({ rows: [] })),
       api('/api/devices').catch(() => ({ rows: [] })),
+      api('/api/mobile/users').catch(() => ({ rows: [] })),
     ]);
     state.proposalsAll = pr.rows || [];
     state.devices = dv.rows || [];
+    state.users = us.rows || [];
     updateBadges();
   }
 
@@ -235,6 +240,7 @@
       else if (state.view === 'book') await loadBook();
       else if (state.view === 'agent') await loadAgent();
       else if (state.view === 'devices') await loadDevices();
+      else if (state.view === 'users') await loadUsers();
     } catch (err) {
       viewEl.innerHTML = errorState(err);
     }
@@ -862,6 +868,54 @@
       btn.disabled = false; btn.textContent = oldText;
       await refreshAllData();
     }
+  }
+
+
+  // ── Users (Khata onboarding) ─────────────────────────────────────────────
+  async function loadUsers() {
+    const res = await api('/api/mobile/users');
+    state.users = res.rows || [];
+    updateBadges();
+    if (state.view === 'users') renderUsers();
+  }
+  function userSourcePill(source) {
+    const s = String(source || 'local');
+    if (s === 'signup') return pill('delivered', 'Mobile signup');
+    if (s === 'ghostbook') return pill('running', 'GhostBook import');
+    if (s === 'demo') return pill('scripted', 'Demo');
+    return pill('upcoming', titleCase(s));
+  }
+  function renderUsers() {
+    if (state.view !== 'users') return;
+    const users = state.users || [];
+    const signups = users.filter(u => u.source === 'signup').length;
+    const pinSet = users.filter(u => u.credential_set).length;
+    const imported = users.filter(u => u.source === 'ghostbook').length;
+    viewEl.innerHTML = `
+      <div class="metric-grid">
+        <section class="card metric"><div class="metric-top"><span class="metric-label">Khata users</span></div><div class="metric-value">${users.length}</div><div class="metric-foot">Accounts on this server database</div></section>
+        <section class="card metric teal"><div class="metric-top"><span class="metric-label">Mobile signups</span></div><div class="metric-value">${signups}</div><div class="metric-foot">Self-registered in the Khata app</div></section>
+        <section class="card metric"><div class="metric-top"><span class="metric-label">PIN protected</span></div><div class="metric-value">${pinSet}</div><div class="metric-foot">Chose their own PIN (rest use last-4)</div></section>
+        <section class="card metric warn"><div class="metric-top"><span class="metric-label">GhostBook accounts</span></div><div class="metric-value">${imported}</div><div class="metric-foot">Created by backup import</div></section>
+      </div>
+      <section class="card">
+        <div class="card-head"><div><h2>Joined LedgerBook (Khata)</h2><div class="sub">A new signup appears here the moment it is saved on the server. Open <a href="/mobile" target="_blank" rel="noopener">the Khata app ↗</a>, create an account, then refresh this page to watch the row arrive.</div></div></div>
+        <div class="card-body">
+          ${users.length ? `<div class="table-wrap"><table>
+            <thead><tr><th>Name</th><th>Phone number</th><th>Date joined</th><th>Joined via</th><th>PIN</th><th class="num">Logins</th><th class="num">Loans</th><th class="num">Amount transferred</th></tr></thead>
+            <tbody>${users.map(u => `<tr>
+              <td><span class="cell-main">${esc(u.display_name || u.customer || '—')}</span><div class="cell-sub">Customer #${esc(u.customer_id)} · ${esc(titleCase(u.party_type || 'customer'))}</div></td>
+              <td class="mono">${esc(u.phone || u.phone_normalized || '—')}</td>
+              <td>${esc(dateTimeFmt(u.joined_at || u.created_at))}</td>
+              <td>${userSourcePill(u.source)}</td>
+              <td>${u.credential_set ? pill('delivered', 'PIN set') : pill('due', 'Last-4 default')}</td>
+              <td class="num">${esc(u.login_count ?? 0)}<div class="cell-sub">${u.last_login_at ? 'last ' + esc(dateTimeFmt(u.last_login_at)) : 'never'}</div></td>
+              <td class="num">${esc(u.loan_count ?? 0)}</td>
+              <td class="num amount">${esc(money(u.amount_transferred_minor || 0, 'INR', 2))}</td>
+            </tr>`).join('')}</tbody></table></div>`
+          : `<div class="empty"><strong>No Khata users yet</strong>Share the mobile app link and ask someone to create an account — they will appear here instantly.</div>`}
+        </div>
+      </section>`;
   }
 
   // ── Devices ──────────────────────────────────────────────────────────────

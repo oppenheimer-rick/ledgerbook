@@ -1631,6 +1631,23 @@ class GhostBookImportAndMobileTests(unittest.TestCase):
         self.assertEqual(len(board["loans"]), 1)
         self.assertEqual(board["khata"]["count"], 1)
 
+        # Business onboarding list sees the signup with join/activity fields.
+        rows = self.client.get("/api/mobile/users").json()["rows"]
+        mine = [r for r in rows if r["phone_normalized"] == "919000012345"]
+        self.assertEqual(len(mine), 1)
+        mine = mine[0]
+        self.assertEqual(mine["display_name"], "New User")
+        # Importer attach flips provenance source to ghostbook; joined_at stays
+        # the original mobile_users signup timestamp.
+        self.assertEqual(mine["source"], "ghostbook")
+        self.assertTrue(mine["credential_set"])
+        self.assertEqual(mine["joined_at"], mine["created_at"])
+        self.assertTrue(mine["joined_at"])
+        self.assertGreaterEqual(mine["login_count"], 2)
+        self.assertTrue(mine["last_login_at"])
+        self.assertEqual(mine["loan_count"], 1)
+        self.assertEqual(mine["amount_transferred_minor"], 20000)
+
     def test_signup_activates_imported_party_and_validation(self):
         self.assertEqual(self._import().status_code, 200)
         # Validation failures.
@@ -1704,6 +1721,7 @@ class GhostBookImportAndMobileTests(unittest.TestCase):
             self.assertIn("ledgerbook-mark.svg", page.text)
             self.assertIn("brand-ledger", page.text)
             self.assertIn("brand-book", page.text)
+        self.assertIn('data-view="users"', index.text)      # Business onboarding list
         self.assertIn('class="brand-mark"', index.text)     # large sidebar logo
         self.assertIn('class="login-mark"', mobile.text)    # large login logo
         self.assertIn('class="brand-mark"', mobile.text)    # app-bar logo

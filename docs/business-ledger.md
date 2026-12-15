@@ -391,6 +391,13 @@ Import behaviour, automatically on every import:
   `next_due`, derived instalment states, loans, khata entries, messages,
   `green_tick: true` and `freshness`. Money fields include integer
   `*_minor`, numeric major-unit and formatted display forms.
+- **Business → Users view.** The control room's **Users** page lists every
+  Khata account straight from the server database (`GET /api/mobile/users`):
+  name, phone number, **date joined** (`mobile_users.created_at`, also exposed
+  as `joined_at`/`date_joined`), joined-via source (mobile signup / GhostBook
+  import / demo), PIN-set vs last-4 default, login count + last login, loan
+  count and amount transferred. A signup in the Khata app appears there
+  immediately on refresh — this is the real-life onboarding check.
 - `POST /api/mobile/credential` lets the operator replace the default last-4
   credential with a private PIN (`pbkdf2_hmac` salted hash); logout deletes
   the session token.

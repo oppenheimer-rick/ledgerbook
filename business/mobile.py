@@ -387,8 +387,21 @@ def logout(conn: sqlite3.Connection, token: str | None) -> bool:
 
 def list_users(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
-        "SELECT u.*, c.name AS customer, c.party_type, c.source, c.source_id"
-        " FROM mobile_users u JOIN customers c ON c.id = u.customer_id ORDER BY u.id"
+        "SELECT u.*, c.name AS customer, c.party_type, c.source, c.source_id,"
+        " (SELECT MAX(s.last_seen_at) FROM mobile_sessions s WHERE s.user_id = u.id)"
+        "   AS last_login_at,"
+        " (SELECT COUNT(*) FROM mobile_sessions s WHERE s.user_id = u.id)"
+        "   AS login_count,"
+        " (SELECT COUNT(*) FROM loans l WHERE l.customer_id = c.id) AS loan_count,"
+        " (SELECT COALESCE(SUM(p.amount_minor), 0) FROM payments p"
+        "   JOIN loans l ON l.id = p.loan_id WHERE l.customer_id = c.id)"
+        "   AS loan_paid_minor,"
+        " (SELECT COALESCE(SUM(k.amount_minor), 0) FROM khata_entries k"
+        "   WHERE k.customer_id = c.id AND k.kind = 'got') AS khata_got_minor,"
+        " (SELECT COALESCE(SUM(k.amount_minor), 0) FROM khata_entries k"
+        "   WHERE k.customer_id = c.id AND k.kind = 'gave') AS khata_gave_minor"
+        " FROM mobile_users u JOIN customers c ON c.id = u.customer_id"
+        " ORDER BY u.created_at DESC, u.id DESC"
     ).fetchall()
     out = []
     for row in rows:
@@ -397,6 +410,18 @@ def list_users(conn: sqlite3.Connection) -> list[dict]:
         item["party_type"] = row["party_type"]
         item["source"] = row["source"]
         item["source_id"] = row["source_id"]
+        # Onboarding/activity fields for the Business control room.
+        item["joined_at"] = row["created_at"]
+        item["date_joined"] = row["created_at"]
+        item["last_login_at"] = row["last_login_at"]
+        item["login_count"] = int(row["login_count"] or 0)
+        item["loan_count"] = int(row["loan_count"] or 0)
+        if str(row["party_type"] or "customer") == "supplier":
+            item["amount_transferred_minor"] = int(row["khata_gave_minor"] or 0)
+        else:
+            item["amount_transferred_minor"] = (
+                int(row["loan_paid_minor"] or 0) + int(row["khata_got_minor"] or 0)
+            )
         digits = digits_only(row["phone_normalized"] or row["phone"])
         item["default_credential_hint"] = ("last 4 digits" if len(digits) >= 4 else "phone digits")
         item["default_credential_last4"] = digits[-4:] if not row["credential_hash"] and len(digits) >= 4 else None
