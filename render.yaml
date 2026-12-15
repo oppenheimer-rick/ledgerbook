@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: ledgerbook-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: LEDGER_DB
+        value: /app/data/ledger.sqlite3
+      - key: LEDGER_SEED_DEMO
+        value: "1"
+      - key: LEDGER_DEMO
+        value: "0"
+      - key: LEDGER_DEMO_PHONE
+        value: "9000000001"
+      - key: LEDGER_DEMO_PIN
+        value: "1234"

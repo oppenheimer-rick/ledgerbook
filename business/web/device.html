@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>LedgerBook · Device Inbox</title>
+  <link rel="icon" type="image/svg+xml" href="/static/ledgerbook-mark.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+  <style>
+    body{min-height:100vh;display:flex;justify-content:center;padding:0}
+    .device-page{width:100%;max-width:460px;min-height:100vh;display:flex;flex-direction:column;background:var(--bg);border-left:1px solid var(--line);border-right:1px solid var(--line)}
+    .dp-brandbar{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--bg)}
+    .dp-brandbar img{width:38px;height:38px;border-radius:11px;display:block;box-shadow:0 6px 16px rgba(0,0,0,.3),0 0 0 1px rgba(182,195,167,.12)}
+    .dp-brand-word{display:flex;align-items:baseline;font-family:var(--font-display);font-size:20px;line-height:1;letter-spacing:-.045em}
+    .dp-brand-ledger{font-style:italic;font-weight:600;color:var(--text)}
+    .dp-brand-book{font-weight:700;color:var(--accent2);margin-left:1px}
+    .dp-brand-edition{margin-left:auto;font-size:8.5px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;color:var(--accent2);background:var(--accent-soft);border:1px solid rgba(154,168,140,.28);padding:3px 7px;border-radius:999px;white-space:nowrap}
+    .dp-head{padding:18px 18px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;position:sticky;top:0;background:var(--bg);z-index:3}
+    .dp-avatar{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;font-weight:700;background:var(--card3);border:1px solid var(--line);color:var(--accent2);flex:none}
+    .dp-name{font-size:15px;font-weight:700}
+    .dp-sub{font-size:11.5px;color:var(--muted)}
+    .dp-badge{margin-left:auto;font-size:10px;font-weight:700;color:var(--teal);background:var(--teal-soft);border:1px solid rgba(143,166,144,.25);padding:3px 8px;border-radius:99px;white-space:nowrap}
+    .dp-feed{flex:1;padding:17px 13px 27px;display:flex;flex-direction:column;gap:11px}
+    .dp-date{align-self:center;font-size:10.5px;color:var(--muted2);padding:3px 10px;border-radius:99px;background:var(--card)}
+    .dp-bubble{padding:12px 13px;border-radius:16px 16px 16px 5px;background:var(--card2);border:1px solid var(--line-soft);font-size:13px;line-height:1.6;color:#d9d7cb}
+    .dp-bubble.overdue{border-color:rgba(184,135,125,.3);background:rgba(184,135,125,.06)}
+    .dp-bubble-top{display:flex;justify-content:space-between;gap:8px;font-size:9.5px;font-weight:800;text-transform:uppercase;letter-spacing:.09em;color:var(--accent2);margin-bottom:6px}
+    .dp-bubble.overdue .dp-bubble-top{color:#caa097}
+    .dp-time{color:var(--muted2);font-weight:600;letter-spacing:0;text-transform:none}
+    .dp-pay{margin-top:11px;width:100%;border:0;border-radius:8px;padding:10px 12px;background:var(--accent);color:#161812;font-weight:750;font-size:12.5px}
+    .dp-pay:disabled{opacity:.55}
+    .dp-paid{margin-top:9px;font-size:11.5px;font-weight:700;color:var(--teal)}
+    .dp-empty{margin:auto;text-align:center;color:var(--muted);font-size:13px;padding:40px 20px}
+    .dp-empty b{display:block;font-size:28px;margin-bottom:8px}
+    .dp-foot{padding:11px 15px 17px;border-top:1px solid var(--line);text-align:center;font-size:10.5px;color:var(--muted2);line-height:1.55}
+    .dp-error{margin:20px 16px;padding:13px;border-radius:9px;border:1px solid rgba(184,135,125,.4);background:var(--coral-soft);color:#d9b3aa;font-size:13px}
+    .dp-wa{display:inline-flex;margin-top:11px;align-items:center;justify-content:center;width:100%;border:1px solid rgba(143,166,144,.3);border-radius:8px;padding:9px 12px;background:var(--teal-soft);color:#b9cfba;font-weight:650;font-size:12px;text-decoration:none}
+  </style>
+</head>
+<body>
+  <main class="device-page" id="device-page">
+    <header class="dp-brandbar">
+      <img src="/static/ledgerbook-mark.svg" alt="LedgerBook open-ledger mark">
+      <span class="dp-brand-word" aria-label="LedgerBook"><span class="dp-brand-ledger">Ledger</span><span class="dp-brand-book">Book</span></span>
+      <span class="dp-brand-edition">Device inbox</span>
+    </header>
+    <div class="dp-empty"><b>◌</b>Loading this device's inbox…</div>
+  </main>
+  <script src="/static/device.js"></script>
+</body>
+</html>

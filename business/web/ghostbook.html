@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151613">
+  <meta name="color-scheme" content="dark">
+  <title>LedgerBook (Khata)</title>
+  <link rel="icon" type="image/svg+xml" href="/static/ledgerbook-mark.svg">
+  <style>
+    /* LedgerBook (Khata) — phone-first ledger app using the same quiet,
+       low-saturation control-room palette. No external assets or build step. */
+    :root{
+      --bg:#151613; --bg2:#191a17; --card:#1c1e1a; --card2:#22241f; --card3:#292b25;
+      --line:#2f322a; --line-soft:rgba(188,192,170,.11);
+      --text:#e3e1d7; --muted:#989788; --muted2:#747369;
+      --accent:#9aa88c; --accent2:#b6c3a7; --accent-soft:rgba(154,168,140,.14);
+      --teal:#8fa690; --teal-soft:rgba(143,166,144,.13);
+      --green:#7fb58a; --green-soft:rgba(127,181,138,.12);
+      --coral:#b8877d; --coral-soft:rgba(184,135,125,.14);
+      --warn:#b6a273; --warn-soft:rgba(182,162,115,.13);
+      --blue:#8c9daa; --blue-soft:rgba(140,157,170,.13);
+      --radius:14px;
+      --font-display:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;
+      --font-body:"Avenir Next","Segoe UI",system-ui,-apple-system,Roboto,"Noto Sans",sans-serif;
+      --font-mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+    }
+    *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+    html,body{margin:0;min-height:100%}
+    body{
+      background:var(--bg); color:var(--text);
+      font-family:var(--font-body);
+      font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased;
+    }
+    button,input,textarea,select{font:inherit;color:inherit}
+    button{cursor:pointer}
+    a{color:var(--accent2);text-decoration:none}
+    a:hover{text-decoration:underline}
+    ::selection{background:rgba(154,168,140,.32)}
+    h1,h2,h3,h4,p{margin:0}
+    .hidden{display:none!important}
+    .mono{font-family:var(--font-mono)}
+
+    .phone{
+      width:100%; max-width:460px; min-height:100vh; margin:0 auto;
+      background:var(--bg); border-left:1px solid var(--line); border-right:1px solid var(--line);
+      display:flex; flex-direction:column; position:relative;
+    }
+    @media (min-width:560px){
+      body{padding:26px 0;background:#10110f}
+      .phone{min-height:calc(100vh - 52px);border:1px solid var(--line);border-radius:26px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.35)}
+    }
+
+    .app-bar{
+      display:flex;align-items:center;gap:11px;padding:14px 16px 12px;
+      border-bottom:1px solid var(--line-soft);position:sticky;top:0;z-index:5;background:var(--bg);
+    }
+    .brand-mark{
+      width:44px;height:44px;border-radius:12px;display:block;flex:none;
+      box-shadow:0 7px 18px rgba(0,0,0,.32),0 0 0 1px rgba(182,195,167,.12);
+    }
+    .brand-text{display:flex;flex-direction:column;line-height:1;min-width:0}
+    .brand-word{display:flex;align-items:baseline;font-family:var(--font-display);font-size:21px;line-height:1;letter-spacing:-.045em}
+    .brand-ledger{font-style:italic;font-weight:600;color:var(--text)}
+    .brand-book{font-weight:700;color:var(--accent2);margin-left:1px}
+    .brand-edition{display:flex;align-items:center;gap:5px;margin-top:5px;flex-wrap:wrap}
+    .brand-qual{
+      display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;line-height:1.45;
+      font-size:8px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;
+      color:var(--accent2);background:var(--accent-soft);border:1px solid rgba(154,168,140,.28);
+    }
+    .brand-sub{font-size:8.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.13em;font-weight:650}
+    .app-bar .spacer{flex:1}
+    .ghost-btn{
+      background:transparent;border:1px solid var(--line);border-radius:9px;
+      padding:7px 10px;font-size:11.5px;font-weight:600;color:var(--muted);
+    }
+    .ghost-btn:hover,.ghost-btn:focus-visible{color:var(--text);border-color:var(--muted2)}
+
+    /* ── login ──────────────────────────────────────────────────────────── */
+    #login-view{
+      flex:1;display:flex;flex-direction:column;justify-content:center;
+      padding:26px 22px 34px;gap:18px;
+    }
+    .login-hero{text-align:center;display:flex;flex-direction:column;align-items:center;gap:9px}
+    .login-mark{
+      width:104px;height:104px;display:block;border-radius:26px;margin-bottom:4px;
+      box-shadow:0 18px 42px rgba(0,0,0,.38),0 0 0 1px rgba(182,195,167,.14);
+    }
+    .login-word{font-size:48px;letter-spacing:-.055em;justify-content:center}
+    .login-edition{display:flex;align-items:center;gap:8px;margin-top:-2px}
+    .login-edition .brand-qual{font-size:9px;padding:2px 8px}
+    .login-edition-label{font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:.16em;font-weight:700}
+    .login-hero p{font-size:12px;color:var(--muted);max-width:320px;margin-top:2px}
+    .card{
+      background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+      padding:16px;box-shadow:0 1px 0 rgba(0,0,0,.22);
+    }
+    .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+    .card h2{font-size:14.5px;letter-spacing:-.01em;font-weight:680}
+    .card .sub{font-size:11px;color:var(--muted);line-height:1.45;margin-top:2px}
+    .field{display:flex;flex-direction:column;gap:6px;margin-top:12px}
+    .field label{font-size:10.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+    .field input{
+      width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:10px;
+      padding:11px 12px;font-size:15px;color:var(--text);outline:none;
+    }
+    .field input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+    .field .hint{font-size:10.5px;color:var(--muted2)}
+    .btn{
+      width:100%;margin-top:14px;border:1px solid var(--line);border-radius:10px;
+      padding:12px 14px;font-size:13.5px;font-weight:680;background:var(--card2);color:var(--text);
+    }
+    .btn.primary{background:var(--accent-soft);border-color:rgba(154,168,140,.35);color:var(--accent2)}
+    .btn.primary:hover{background:rgba(154,168,140,.2)}
+    .btn:disabled{opacity:.55;cursor:wait}
+    .error-box{
+      margin-top:10px;padding:9px 11px;border-radius:9px;border:1px solid rgba(184,135,125,.35);
+      background:var(--coral-soft);color:#d9b0a6;font-size:11.5px;line-height:1.4;
+    }
+    .notice-box{
+      margin-top:10px;padding:9px 11px;border-radius:9px;border:1px solid rgba(127,181,138,.3);
+      background:var(--green-soft);color:var(--accent2);font-size:11.5px;line-height:1.4;
+    }
+    .auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:5px}
+    .auth-tab{background:transparent;border:0;border-radius:8px;padding:9px 8px;font-size:12.5px;font-weight:680;color:var(--muted)}
+    .auth-tab.active{background:var(--card2);color:var(--text);border:1px solid var(--line)}
+    .demo-box{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+    .demo-box button{width:auto;margin:0;padding:7px 10px;font-size:11.5px}
+    .backup-panel{margin-top:0;border-top:1px solid var(--line);padding:14px 16px}
+    .backup-panel.card{margin-top:0;padding:14px 16px}
+    .backup-panel summary{cursor:pointer;font-size:12px;font-weight:650;color:var(--accent2);list-style:none}
+    .backup-panel summary::-webkit-details-marker{display:none}
+    .backup-panel summary::after{content:" +";color:var(--muted)}
+    .backup-panel[open] summary::after{content:" –"}
+    .file-row{display:flex;flex-direction:column;gap:9px;margin-top:11px}
+    .file-row input[type=file]{font-size:11px;color:var(--muted);max-width:100%}
+    .login-foot{text-align:center;font-size:10.5px;color:var(--muted2);line-height:1.5}
+
+    /* ── app shell ──────────────────────────────────────────────────────── */
+    #app-view{flex:1;display:flex;flex-direction:column;min-height:0}
+    .content{flex:1;padding:16px 18px 96px;overflow:auto}
+    .tabbar{
+      position:sticky;bottom:0;display:grid;grid-template-columns:repeat(4,1fr);
+      border-top:1px solid var(--line);background:var(--bg);padding:6px 8px calc(6px + env(safe-area-inset-bottom));
+      z-index:6;
+    }
+    .tab-btn{
+      background:transparent;border:0;border-radius:9px;padding:7px 4px 6px;
+      display:flex;flex-direction:column;align-items:center;gap:3px;
+      color:var(--muted2);font-size:10px;font-weight:650;letter-spacing:.02em;
+    }
+    .tab-btn svg{width:19px;height:19px}
+    .tab-btn.active{color:var(--text);background:var(--card2)}
+
+    /* ── dashboard hero ─────────────────────────────────────────────────── */
+    .hero{
+      background:var(--card);border:1px solid var(--line);border-radius:18px;
+      padding:26px 18px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;
+      text-align:center;
+    }
+    .tick-circle{
+      width:92px;height:92px;border-radius:50%;
+      border:4px solid var(--green);color:var(--green);background:var(--green-soft);
+      display:grid;place-items:center;margin-bottom:2px;
+    }
+    .tick-circle svg{width:48px;height:48px}
+    .hero .eyebrow{font-size:10px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+    .hero .amount{font-family:var(--font-display);font-size:44px;line-height:1;font-weight:600;letter-spacing:-.035em;font-variant-numeric:lining-nums tabular-nums}
+    .hero .verified{
+      display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:650;
+      color:var(--accent2);background:var(--accent-soft);border:1px solid rgba(154,168,140,.28);
+      padding:4px 9px;border-radius:999px;
+    }
+    .hero .verified i{width:6px;height:6px;border-radius:50%;background:var(--green);display:inline-block}
+    .hero .person{font-size:11.5px;color:var(--muted)}
+    .detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+    .stat{
+      background:var(--card);border:1px solid var(--line-soft);border-radius:11px;padding:11px 12px;
+      display:flex;flex-direction:column;gap:2px;
+    }
+    .stat span{font-size:9.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+    .stat strong{font-size:14px;font-weight:680;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+    .stat small{font-size:10px;color:var(--muted2);line-height:1.35}
+    .mini-line{
+      display:flex;align-items:center;justify-content:space-between;gap:10px;
+      padding:10px 0;border-bottom:1px solid var(--line-soft);font-size:12px;
+    }
+    .mini-line:last-child{border-bottom:0;padding-bottom:0}
+    .mini-line .label{color:var(--muted);font-size:11px}
+    .mini-line .val{text-align:right;font-variant-numeric:tabular-nums}
+    .freshness{
+      margin-top:12px;padding:11px 13px;border-radius:11px;border:1px dashed var(--line);
+      font-size:10px;color:var(--muted);line-height:1.55;background:var(--bg2);
+    }
+    .freshness strong{color:var(--muted);font-weight:650;display:block;font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;margin-bottom:2px}
+    .section-title{font-size:10px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:18px 2px 8px}
+    .empty{padding:18px 12px;text-align:center;font-size:11.5px;color:var(--muted);border:1px dashed var(--line);border-radius:11px}
+    .list-row{
+      display:flex;align-items:flex-start;justify-content:space-between;gap:10px;
+      padding:11px 0;border-bottom:1px solid var(--line-soft);
+    }
+    .list-row:last-child{border-bottom:0}
+    .list-row .left{min-width:0}
+    .list-row .title{font-size:12px;font-weight:640}
+    .list-row .meta{font-size:10px;color:var(--muted);margin-top:2px;line-height:1.4;word-break:break-word}
+    .list-row .amount{font-size:12.5px;font-weight:680;white-space:nowrap;font-variant-numeric:tabular-nums}
+    .amount.got{color:var(--green)}
+    .amount.gave{color:var(--warn)}
+    .pill{
+      display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:9.5px;
+      font-weight:700;letter-spacing:.05em;text-transform:uppercase;border:1px solid var(--line);
+      background:var(--card2);color:var(--muted);
+    }
+    .pill.overdue{color:var(--coral);background:var(--coral-soft);border-color:rgba(184,135,125,.3)}
+    .pill.paid,.pill.settled{color:var(--green);background:var(--green-soft);border-color:rgba(127,181,138,.3)}
+    .pill.due{color:var(--warn);background:var(--warn-soft);border-color:rgba(182,162,115,.3)}
+    .pill.upcoming{color:var(--blue);background:var(--blue-soft);border-color:rgba(140,157,170,.3)}
+    .loan-card{padding:14px;margin-bottom:10px}
+    .loan-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+    .loan-head strong{font-size:13.5px}
+    .loan-nums{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:11px 0}
+    .loan-nums div{background:var(--bg2);border:1px solid var(--line-soft);border-radius:9px;padding:8px}
+    .loan-nums span{display:block;font-size:9px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+    .loan-nums b{font-size:11.5px;font-weight:670;font-variant-numeric:tabular-nums}
+    .inst-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-top:1px solid var(--line-soft);font-size:11px}
+    .inst-row .meta{font-size:9.5px;color:var(--muted)}
+    .message-row{padding:10px 0;border-bottom:1px solid var(--line-soft);font-size:11.5px;line-height:1.45;color:var(--text)}
+    .message-row:last-child{border-bottom:0}
+    .message-row .meta{font-size:9.5px;color:var(--muted);margin-bottom:2px}
+    .logout-line{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:16px}
+    .logout-line .who{font-size:11px;color:var(--muted)}
+    .logout-line button{width:auto;margin:0}
+  </style>
+</head>
+<body>
+<div class="phone">
+  <!-- ── Login view ─────────────────────────────────────────────────────── -->
+  <section id="login-view">
+    <div class="login-hero">
+      <img class="login-mark" src="/static/ledgerbook-mark.svg" alt="LedgerBook open-ledger mark">
+      <h1 class="brand-word login-word" aria-label="LedgerBook (Khata)"><span class="brand-ledger">Ledger</span><span class="brand-book">Book</span></h1>
+      <div class="login-edition"><span class="brand-qual">Khata</span><span class="login-edition-label">Personal ledger</span></div>
+      <p>Your personal khata and loan book. Sign in with the phone number your ledger is saved under, or create a new account.</p>
+    </div>
+
+    <div class="auth-tabs" role="tablist" aria-label="Account access">
+      <button class="auth-tab active" id="tab-signin" data-auth="signin" type="button">Sign in</button>
+      <button class="auth-tab" id="tab-signup" data-auth="signup" type="button">Create account</button>
+    </div>
+
+    <div class="notice-box demo-box hidden" id="demo-login-box"></div>
+
+    <form class="card" id="login-form" autocomplete="on">
+      <div class="card-head">
+        <div>
+          <h2>Sign in</h2>
+          <div class="sub">Use your phone number and your PIN (or the last 4 digits of your phone until you create an account).</div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="login-phone">Phone number</label>
+        <input id="login-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel"
+               placeholder="e.g. 98765 43210" required>
+      </div>
+      <div class="field">
+        <label for="login-credential">PIN or last 4 digits</label>
+        <input id="login-credential" name="credential" type="password" inputmode="numeric"
+               autocomplete="current-password" placeholder="••••" required>
+        <div class="hint">No account yet? Use <strong>Create account</strong> above to set a PIN.</div>
+      </div>
+      <div class="error-box hidden" id="login-error" role="alert"></div>
+      <button class="btn primary" id="login-submit" type="submit">Open my ledger</button>
+    </form>
+
+    <form class="card hidden" id="signup-form" autocomplete="on">
+      <div class="card-head">
+        <div>
+          <h2>Create your Khata account</h2>
+          <div class="sub">New phone? Creates a fresh ledger. Imported GhostBook phone? Sets your PIN and opens your existing book.</div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="signup-name">Your name</label>
+        <input id="signup-name" name="name" type="text" autocomplete="name"
+               placeholder="e.g. Asha Verma" maxlength="120" required>
+      </div>
+      <div class="field">
+        <label for="signup-phone">Phone number</label>
+        <input id="signup-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel"
+               placeholder="e.g. 98765 43210" required>
+      </div>
+      <div class="field">
+        <label for="signup-credential">Choose a PIN</label>
+        <input id="signup-credential" name="credential" type="password" inputmode="numeric"
+               autocomplete="new-password" placeholder="At least 4 digits" minlength="4" required>
+        <div class="hint">You will use this phone number and PIN to sign in.</div>
+      </div>
+      <div class="error-box hidden" id="signup-error" role="alert"></div>
+      <button class="btn primary" id="signup-submit" type="submit">Create account &amp; open ledger</button>
+    </form>
+
+    <details class="card backup-panel" id="backup-panel-login">
+      <summary>Import GhostBook backup</summary>
+      <div class="sub" style="margin-top:8px">Restore a GhostBook v2 JSON backup to this server. Re-importing the same file is safe and never duplicates rows. After importing, sign in with the party's phone number (last 4 digits) or create an account with that phone to set a PIN.</div>
+      <div class="file-row">
+        <input type="file" id="backup-file-login" accept="application/json,.json">
+        <button class="btn" id="backup-upload-login" type="button">Import backup</button>
+      </div>
+      <div class="notice-box hidden" id="backup-result-login"></div>
+      <div class="error-box hidden" id="backup-error-login" role="alert"></div>
+    </details>
+
+    <div class="login-foot">Data shown is from your last phone backup import · nothing is sent anywhere else.</div>
+  </section>
+
+  <!-- ── Signed-in app ──────────────────────────────────────────────────── -->
+  <section id="app-view" class="hidden">
+    <header class="app-bar">
+      <img class="brand-mark" src="/static/ledgerbook-mark.svg" alt="LedgerBook open-ledger mark">
+      <div class="brand-text">
+        <div class="brand-word" aria-label="LedgerBook"><span class="brand-ledger">Ledger</span><span class="brand-book">Book</span></div>
+        <div class="brand-edition">
+          <span class="brand-qual">Khata</span>
+          <span class="brand-sub">Personal ledger</span>
+        </div>
+      </div>
+      <div class="spacer"></div>
+      <button class="ghost-btn" id="refresh-btn" type="button">Refresh</button>
+    </header>
+
+    <main class="content" id="content" aria-live="polite"></main>
+
+    <nav class="tabbar" aria-label="LedgerBook sections">
+      <button class="tab-btn active" data-tab="home" type="button">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M4 10.5 12 4l8 6.5V20H4v-9.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.5 20v-5.5h5V20" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="tab-btn" data-tab="khata" type="button">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M5 5.5h14v13H5v-13Zm0 4h14M9 14h3" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        <span>Khata</span>
+      </button>
+      <button class="tab-btn" data-tab="loans" type="button">
+        <svg viewBox="0 0 24 24" fill="none"><rect x="4" y="6" width="16" height="12" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M4 10h16M8 14.5h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        <span>Loans</span>
+      </button>
+      <button class="tab-btn" data-tab="more" type="button">
+        <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.7"/><path d="M12 8v4M12 15.5v.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <span>More</span>
+      </button>
+    </nav>
+  </section>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const TOKEN_KEY = 'ledgerbook.khata.session';
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const state = {
+    token: localStorage.getItem(TOKEN_KEY) || null,
+    session: null,
+    dashboard: null,
+    config: null,
+    tab: 'home',
+  };
+
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+
+  function money(minor, currency = 'INR', decimals = 2) {
+    const sym = currency === 'INR' ? '₹' : (currency + ' ');
+    const n = Number(minor || 0) / 100;
+    return sym + n.toLocaleString('en-IN', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+  }
+  function displayAmount(obj, key) {
+    if (obj && obj[key + '_display']) return obj[key + '_display'];
+    if (obj && typeof obj[key] === 'number') return money(Math.round(obj[key] * 100));
+    const minor = obj && obj[key + '_minor'];
+    return money(Number(minor || 0));
+  }
+  function dateFmt(value) {
+    if (!value) return '—';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  }
+  function dateTimeFmt(value) {
+    if (!value) return '—';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  function titleCase(value) {
+    return String(value || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
+    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, options, { headers }));
+    let data = null;
+    const text = await res.text();
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.error);
+      const err = new Error(typeof detail === 'string' ? detail : `Request failed (${res.status})`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function showLogin(message) {
+    state.session = null;
+    state.dashboard = null;
+    $('#app-view').classList.add('hidden');
+    $('#login-view').classList.remove('hidden');
+    if (message) {
+      const el = $('#login-error');
+      el.textContent = message;
+      el.classList.remove('hidden');
+    }
+  }
+
+  function showApp() {
+    $('#login-view').classList.add('hidden');
+    $('#app-view').classList.remove('hidden');
+  }
+
+  async function signOut() {
+    try { await api('/api/mobile/logout', { method: 'POST' }); } catch (e) { /* local logout still */ }
+    state.token = null;
+    localStorage.removeItem(TOKEN_KEY);
+    showLogin();
+  }
+
+  async function loadDashboard(showErrors = true) {
+    try {
+      const data = await api('/api/mobile/dashboard?days_ahead=7');
+      state.dashboard = data;
+      showApp();
+      render();
+    } catch (err) {
+      if (err.status === 401) {
+        state.token = null;
+        localStorage.removeItem(TOKEN_KEY);
+        showLogin('Your session expired. Please sign in again.');
+      } else if (showErrors) {
+        const box = $('#login-error');
+        box.textContent = err.message || 'Could not load your ledger.';
+        box.classList.remove('hidden');
+      }
+    }
+  }
+
+  // ── rendering ──────────────────────────────────────────────────────────
+  function render() {
+    const d = state.dashboard;
+    if (!d) return;
+    $$('.tab-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === state.tab));
+    const content = $('#content');
+    if (state.tab === 'khata') content.innerHTML = renderKhata(d);
+    else if (state.tab === 'loans') content.innerHTML = renderLoans(d);
+    else if (state.tab === 'more') content.innerHTML = renderMore(d);
+    else content.innerHTML = renderHome(d);
+    if (state.tab === 'more') bindMore();
+  }
+
+  function freshnessBox(d) {
+    const f = d.freshness || d.last_phone_import || {};
+    if (!f || !f.imported_at) {
+      return `<div class="freshness"><strong>Last updated from phone</strong>No phone backup imported yet. Once a GhostBook backup is imported, you will see the phone export time and server import time here.</div>`;
+    }
+    return `<div class="freshness"><strong>Last updated from phone</strong>
+      Data as of phone export ${esc(dateTimeFmt(f.exported_at || f.data_updated_at))}<br>
+      Imported at server time ${esc(dateTimeFmt(f.imported_at))}
+      ${f.business ? `<br>Book: ${esc(f.business)}` : ''}
+    </div>`;
+  }
+
+  function renderHome(d) {
+    const s = d.summary || d;
+    const customer = d.customer || {};
+    const next = s.next_due;
+    const stateLabel = titleCase(s.state || 'on_track');
+    const messages = (d.messages || []).slice(0, 5);
+    const loans = d.loans || [];
+    return `
+      <section class="hero">
+        <div class="tick-circle" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5.5 12.5 10 17l8.5-9.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="eyebrow">Amount transferred</div>
+        <div class="amount" id="amount-transferred">${esc(displayAmount(s, 'amount_transferred'))}</div>
+        <div class="verified"><i></i> ${esc(stateLabel)} · verified record</div>
+        <div class="person">${esc(customer.name || '')}${customer.phone ? ' · ' + esc(customer.phone) : ''}</div>
+      </section>
+
+      <div class="detail-grid">
+        <div class="stat"><span>Paid so far</span><strong>${esc(displayAmount(s, 'paid'))}</strong><small>${s.settled_installments ?? 0} instalments settled</small></div>
+        <div class="stat"><span>Outstanding</span><strong>${esc(displayAmount(s, 'outstanding'))}</strong><small>${s.open_installments ?? 0} open instalments</small></div>
+        <div class="stat"><span>Khata balance</span><strong>${esc(displayAmount(s, 'khata_balance'))}</strong><small>${esc(displayAmount(s, 'khata_gave'))} gave · ${esc(displayAmount(s, 'khata_received'))} got</small></div>
+        <div class="stat"><span>Next due</span><strong>${next ? esc(dateFmt(next.due_date)) : '—'}</strong><small>${next ? esc(displayAmount(next, 'balance')) + ' · ' + esc(titleCase(next.state)) : 'Nothing pending'}</small></div>
+      </div>
+
+      <div class="section-title">Your record</div>
+      <section class="card">
+        <div class="mini-line"><span class="label">Loans</span><span class="val">${loans.length}</span></div>
+        <div class="mini-line"><span class="label">Progress</span><span class="val">${esc(String(s.progress_pct ?? 0))}%</span></div>
+        <div class="mini-line"><span class="label">Account state</span><span class="val"><span class="pill ${esc(s.state || '')}">${esc(stateLabel)}</span></span></div>
+        ${s.overdue_minor > 0 ? `<div class="mini-line"><span class="label">Overdue</span><span class="val" style="color:var(--coral)">${esc(displayAmount(s, 'overdue'))}</span></div>` : ''}
+      </section>
+
+      ${(loans.length === 0 && !(d.khata && d.khata.count)) ? `<div class="freshness" style="margin-top:14px"><strong>Getting started</strong>Your account is ready. Open the More tab to import a GhostBook backup, or ask your operator to add ledger entries.</div>` : ''}
+
+      ${messages.length ? `<div class="section-title">Recent messages</div>
+      <section class="card">
+        ${messages.map(m => `<div class="message-row"><div class="meta">${esc(dateTimeFmt(m.created_at))} · ${esc(titleCase(m.kind || 'message'))}</div>${esc(m.body || '')}</div>`).join('')}
+      </section>` : ''}
+
+      ${freshnessBox(d)}
+    `;
+  }
+
+  function renderKhata(d) {
+    const khata = d.khata || {};
+    const entries = khata.entries || [];
+    const s = d.summary || d;
+    return `
+      <section class="hero" style="padding:20px 16px 18px">
+        <div class="eyebrow">Khata balance</div>
+        <div class="amount" style="font-size:30px">${esc(money(khata.balance_minor || 0))}</div>
+        <div class="person">${esc(displayAmount(s, 'khata_gave'))} gave · ${esc(displayAmount(s, 'khata_received'))} got</div>
+      </section>
+      <div class="section-title">Entries · ${entries.length}</div>
+      <section class="card">
+        ${entries.length ? entries.map(e => `
+          <div class="list-row">
+            <div class="left">
+              <div class="title">${e.kind === 'gave' ? 'Given' : 'Received'}${e.note ? ' · ' + esc(e.note) : ''}</div>
+              <div class="meta">${esc(dateFmt(e.date || e.entry_date))}${e.source_id ? ' · ref ' + esc(e.source_id) : ''}</div>
+            </div>
+            <div class="amount ${e.kind === 'gave' ? 'gave' : 'got'}">${e.kind === 'gave' ? '−' : '+'}${esc(e.amount_display || money(e.amount_minor))}</div>
+          </div>`).join('') : `<div class="empty">No khata entries imported yet.</div>`}
+      </section>
+      ${freshnessBox(d)}
+    `;
+  }
+
+  function installmentRow(inst) {
+    return `<div class="inst-row">
+      <div>
+        <div>#${inst.seq} · due ${esc(dateFmt(inst.due_date))}</div>
+        <div class="meta">${esc(inst.balance_minor > 0 ? displayAmount(inst, 'balance') + ' remaining' : 'Settled')} of ${esc(displayAmount(inst, 'amount'))}</div>
+      </div>
+      <span class="pill ${esc(inst.state || '')}">${esc(titleCase(inst.state || 'upcoming'))}</span>
+    </div>`;
+  }
+
+  function renderLoans(d) {
+    const loans = d.loans || [];
+    return `
+      <div class="section-title">Loans · ${loans.length}</div>
+      ${loans.length ? loans.map(loan => {
+        const insts = loan.instalments || loan.installments || [];
+        return `<section class="card loan-card">
+          <div class="loan-head">
+            <div>
+              <strong>${esc(titleCase(loan.product || 'loan'))} #${loan.loan_id}</strong>
+              <div class="sub">Started ${esc(dateFmt(loan.start_date))} · ${loan.term_months} instalments · ${esc(loan.annual_rate_pct ?? 0)}% p.a.</div>
+            </div>
+            <span class="pill ${loan.status === 'closed' ? 'settled' : 'due'}">${esc(titleCase(loan.status || 'active'))}</span>
+          </div>
+          <div class="loan-nums">
+            <div><span>Principal</span><b>${esc(displayAmount(loan, 'principal'))}</b></div>
+            <div><span>Paid</span><b>${esc(displayAmount(loan, 'paid_to_date'))}</b></div>
+            <div><span>Balance</span><b>${esc(displayAmount(loan, 'outstanding'))}</b></div>
+          </div>
+          ${insts.map(installmentRow).join('')}
+        </section>`;
+      }).join('') : `<div class="empty">No loans imported yet.</div>`}
+      ${freshnessBox(d)}
+    `;
+  }
+
+  function renderMore(d) {
+    const f = d.freshness || d.last_phone_import || {};
+    const customer = d.customer || {};
+    return `
+      <div class="section-title">Account</div>
+      <section class="card">
+        <div class="mini-line"><span class="label">Name</span><span class="val">${esc(customer.name || '—')}</span></div>
+        <div class="mini-line"><span class="label">Phone</span><span class="val">${esc(customer.phone || '—')}</span></div>
+        <div class="mini-line"><span class="label">Ledger source</span><span class="val">${esc(customer.source || 'local')}${customer.source_id ? ' · ' + esc(customer.source_id) : ''}</span></div>
+        <div class="mini-line"><span class="label">As of business date</span><span class="val">${esc(dateFmt(d.as_of))}</span></div>
+      </section>
+
+      <div class="section-title">Phone backup</div>
+      <section class="card">
+        <div class="sub">GhostBook backups are imported on the server and mapped to your account automatically. Re-importing the same backup is idempotent.</div>
+        <div class="file-row" style="margin-top:12px">
+          <input type="file" id="backup-file-app" accept="application/json,.json">
+          <button class="btn" id="backup-upload-app" type="button">Import GhostBook backup</button>
+        </div>
+        <div class="notice-box hidden" id="backup-result-app"></div>
+        <div class="error-box hidden" id="backup-error-app" role="alert"></div>
+      </section>
+
+      ${freshnessBox(d)}
+
+      <div class="logout-line">
+        <span class="who">Signed in as ${esc(d.user ? (d.user.display_name || d.user.phone) : (customer.phone || customer.name || ''))}</span>
+        <button class="ghost-btn" id="logout-btn" type="button">Sign out</button>
+      </div>
+    `;
+  }
+
+  function bindMore() {
+    const logoutBtn = $('#logout-btn');
+    if (logoutBtn) logoutBtn.addEventListener('click', signOut);
+    bindBackupUpload('#backup-file-app', '#backup-upload-app', '#backup-result-app', '#backup-error-app');
+  }
+
+  // ── backup import ──────────────────────────────────────────────────────
+  async function uploadBackup(fileInput, resultEl, errorEl) {
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    resultEl.classList.add('hidden');
+    errorEl.classList.add('hidden');
+    if (!file) {
+      errorEl.textContent = 'Choose a GhostBook backup .json file first.';
+      errorEl.classList.remove('hidden');
+      return;
+    }
+    try {
+      const raw = await file.text();
+      const res = await fetch('/api/import/ghostbook?filename=' + encodeURIComponent(file.name), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: raw,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((data && (data.detail || data.error)) || `Import failed (${res.status})`);
+      resultEl.textContent = `Imported ${file.name}: ${data.customers || 0} new customer(s), ${data.loans || 0} loan(s), ${data.payments || 0} payment(s), ${data.khata_entries || 0} khata entry(ies).` +
+        (data.idempotent_replay ? ' Already up to date (no duplicates created).' : '') +
+        (state.token ? ' Refreshing your ledger…' : ' Sign in with your phone number and last 4 digits.');
+      resultEl.classList.remove('hidden');
+      fileInput.value = '';
+      if (state.token) {
+        state.tab = 'home';
+        await loadDashboard(false);
+      }
+    } catch (err) {
+      errorEl.textContent = err.message || 'Could not import this backup.';
+      errorEl.classList.remove('hidden');
+    }
+  }
+
+  function bindBackupUpload(fileSel, buttonSel, resultSel, errorSel) {
+    const input = $(fileSel);
+    const button = $(buttonSel);
+    if (!input || !button) return;
+    button.addEventListener('click', () => uploadBackup(input, $(resultSel), $(errorSel)));
+  }
+
+  // ── login / signup + startup ───────────────────────────────────────────
+  function showAuth(mode) {
+    const signupMode = mode === 'signup';
+    $('#login-form').classList.toggle('hidden', signupMode);
+    $('#signup-form').classList.toggle('hidden', !signupMode);
+    $('#tab-signin').classList.toggle('active', !signupMode);
+    $('#tab-signup').classList.toggle('active', signupMode);
+    $('#login-error').classList.add('hidden');
+    $('#signup-error').classList.add('hidden');
+  }
+
+  function beginSession(result) {
+    state.token = result.token;
+    state.session = result;
+    localStorage.setItem(TOKEN_KEY, result.token);
+    state.tab = 'home';
+    return loadDashboard();
+  }
+
+  $('#login-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const phone = $('#login-phone').value.trim();
+    const credential = $('#login-credential').value.trim();
+    const errorEl = $('#login-error');
+    errorEl.classList.add('hidden');
+    if (!phone || !credential) {
+      errorEl.textContent = 'Enter your phone number and PIN / last 4 digits.';
+      errorEl.classList.remove('hidden');
+      return;
+    }
+    const btn = $('#login-submit');
+    btn.disabled = true;
+    btn.textContent = 'Checking…';
+    try {
+      const result = await api('/api/mobile/login', {
+        method: 'POST', body: JSON.stringify({ phone, credential }),
+      });
+      await beginSession(result);
+    } catch (err) {
+      errorEl.textContent = err.message || 'Phone or credential did not match. Create an account if you are new.';
+      errorEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Open my ledger';
+    }
+  });
+
+  $('#signup-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const name = $('#signup-name').value.trim();
+    const phone = $('#signup-phone').value.trim();
+    const credential = $('#signup-credential').value.trim();
+    const errorEl = $('#signup-error');
+    errorEl.classList.add('hidden');
+    if (!name || !phone || credential.length < 4) {
+      errorEl.textContent = 'Enter your name, phone number and a PIN of at least 4 characters.';
+      errorEl.classList.remove('hidden');
+      return;
+    }
+    const btn = $('#signup-submit');
+    btn.disabled = true;
+    btn.textContent = 'Creating account…';
+    try {
+      const result = await api('/api/mobile/signup', {
+        method: 'POST', body: JSON.stringify({ name, phone, credential }),
+      });
+      $('#signup-form').reset();
+      await beginSession(result);
+    } catch (err) {
+      errorEl.textContent = err.message || 'Could not create the account.';
+      errorEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Create account & open ledger';
+    }
+  });
+
+  $$('.auth-tab').forEach(btn => {
+    btn.addEventListener('click', () => showAuth(btn.dataset.auth));
+  });
+
+  async function loadDemoLogin() {
+    try {
+      const cfg = await api('/api/config');
+      state.config = cfg;
+      if (!cfg || !cfg.demo_login || !cfg.demo_login.phone) return;
+      const demo = cfg.demo_login;
+      const box = $('#demo-login-box');
+      box.innerHTML = `<span>Demo login ready: <strong>${esc(demo.phone)}</strong> · PIN <strong>${esc(demo.credential)}</strong></span><button class="btn primary" id="use-demo-login" type="button">Use demo account</button>`;
+      box.classList.remove('hidden');
+      $('#use-demo-login').addEventListener('click', () => {
+        showAuth('signin');
+        $('#login-phone').value = demo.phone;
+        $('#login-credential').value = demo.credential;
+        $('#login-form').requestSubmit();
+      });
+    } catch (err) { /* demo hint is optional */ }
+  }
+
+  $$('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.tab = btn.dataset.tab;
+      render();
+    });
+  });
+
+  $('#refresh-btn').addEventListener('click', () => loadDashboard());
+  bindBackupUpload('#backup-file-login', '#backup-upload-login', '#backup-result-login', '#backup-error-login');
+
+  (async function start() {
+    loadDemoLogin();
+    if (!state.token) return;
+    try {
+      const me = await api('/api/mobile/me');
+      state.session = me;
+      await loadDashboard();
+    } catch (err) {
+      state.token = null;
+      localStorage.removeItem(TOKEN_KEY);
+      showLogin();
+    }
+  })();
+})();
+</script>
+</body>
+</html>
