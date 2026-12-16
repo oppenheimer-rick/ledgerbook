@@ -1,0 +1,13 @@
+{
+  "appId": "com.ledgerbook.khata",
+  "appName": "LedgerBook (Khata)",
+  "webDir": "www",
+  "server": {
+    "url": "https://ledgerbook-demo.onrender.com/mobile",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "backgroundColor": "#151613"
+}

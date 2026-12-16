@@ -1,0 +1,32 @@
+{
+  "name": "ledgerbook",
+  "version": "1.0.0",
+  "description": "A money ledger with reminder outbox and a proposal-only agent — plus a customer-facing khata app.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oppenheimer-rick/ledgerbook.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/oppenheimer-rick/ledgerbook/issues"
+  },
+  "homepage": "https://github.com/oppenheimer-rick/ledgerbook#readme",
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0"
+  }
+}

@@ -8,3 +8,10 @@ venv/
 .env
 *.log
 .DS_Store
+
+# Capacitor / Android build artifacts
+node_modules/
+android/.gradle/
+android/app/build/
+android/local.properties
+*.apk
