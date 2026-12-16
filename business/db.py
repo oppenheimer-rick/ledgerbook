@@ -20,6 +20,7 @@ import csv
 import os
 import secrets
 import sqlite3
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 from random import Random
@@ -510,8 +511,14 @@ def turso_config() -> tuple[str, str] | None:
     return None
 
 
+_LAST_TURSO_ERROR: str | None = None
+
+
 def db_backend() -> str:
-    """'turso-libsql' when the Turso replica is configured, else 'sqlite-file'."""
+    """Backend in use: 'turso-libsql' / 'libsql-local' / 'sqlite-file', or
+    'sqlite-fallback' when Turso is configured but currently unreachable."""
+    if _LAST_TURSO_ERROR:
+        return "sqlite-fallback"
     cfg = turso_config()
     if cfg is None:
         return "sqlite-file"
@@ -523,25 +530,34 @@ def connect(db_path: str | Path | None = None):
     path.parent.mkdir(parents=True, exist_ok=True)
     cfg = turso_config()
     if cfg is not None:
-        import libsql
+        global _LAST_TURSO_ERROR
+        try:
+            import libsql
 
-        sync_url, auth_token = cfg
-        kwargs = {"timeout": 10.0}
-        if sync_url:
-            kwargs["sync_url"] = sync_url
-            kwargs["auth_token"] = auth_token
-        raw = libsql.connect(database=str(path), **kwargs)
-        conn = _LibsqlConnection(raw, sync=bool(sync_url))
-        conn.sync()
-        for pragma in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000",
-                       "PRAGMA journal_mode = WAL"):
-            try:
-                conn.execute(pragma).fetchall()
-            except Exception:
-                pass
-        _ensure_schema(conn)
-        conn.commit()
-        return conn
+            sync_url, auth_token = cfg
+            kwargs = {"timeout": 10.0}
+            if sync_url:
+                kwargs["sync_url"] = sync_url
+                kwargs["auth_token"] = auth_token
+            raw = libsql.connect(database=str(path), **kwargs)
+            conn = _LibsqlConnection(raw, sync=bool(sync_url))
+            conn.sync()
+        except Exception as exc:  # bad token / Turso down: never kill the server
+            _LAST_TURSO_ERROR = f"{exc.__class__.__name__}: {exc}"[:200]
+            print(f"[ledgerbook] Turso/libSQL unavailable "
+                  f"({_LAST_TURSO_ERROR}); falling back to local SQLite",
+                  file=sys.stderr, flush=True)
+        else:
+            _LAST_TURSO_ERROR = None
+            for pragma in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000",
+                           "PRAGMA journal_mode = WAL"):
+                try:
+                    conn.execute(pragma).fetchall()
+                except Exception:
+                    pass
+            _ensure_schema(conn)
+            conn.commit()
+            return conn
     sqlite_conn = sqlite3.connect(path, timeout=10.0)
     sqlite_conn.row_factory = sqlite3.Row
     sqlite_conn.execute("PRAGMA foreign_keys = ON")
