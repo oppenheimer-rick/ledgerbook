@@ -20,7 +20,9 @@ import csv
 import os
 import secrets
 import sqlite3
+import subprocess
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from random import Random
@@ -496,6 +498,39 @@ class _LibsqlConnection:
         return False
 
 
+def _probe_turso(sync_url: str, auth_token: str) -> tuple[bool, str]:
+    """Prove Turso reachability + auth from a killable subprocess.
+
+    libsql's native connect/sync can block for minutes on a bad port and
+    holds the GIL, so it cannot be guarded by a thread.  A short-lived
+    child process performing a remote SELECT 1 gives the same signal:
+    success there means the in-process replica connect will be fast.
+    """
+    code = (
+        "import libsql, os\n"
+        "c = libsql.connect(database=os.environ['TURSO_DATABASE_URL'], "
+        "auth_token=os.environ['TURSO_AUTH_TOKEN'], timeout=5.0)\n"
+        "c.execute('SELECT 1').fetchone()\n"
+        "c.close()\n"
+    )
+    env = dict(os.environ)
+    env["TURSO_DATABASE_URL"] = sync_url
+    env["TURSO_AUTH_TOKEN"] = auth_token
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code], timeout=15,
+            capture_output=True, text=True, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "probe timed out after 15s"
+    except Exception as exc:
+        return False, f"{exc.__class__.__name__}: {exc}"[:200]
+    if result.returncode == 0:
+        return True, ""
+    tail = (result.stderr or result.stdout or "").strip().splitlines()
+    return False, (tail[-1] if tail else "probe failed")[:200]
+
+
 def turso_config() -> tuple[str, str] | None:
     """(sync_url, auth_token) when Turso/libsql mode is configured, else None.
 
@@ -512,6 +547,8 @@ def turso_config() -> tuple[str, str] | None:
 
 
 _LAST_TURSO_ERROR: str | None = None
+_TURSO_DOWN_UNTIL: float = 0.0
+_TURSO_PROBED_OK: bool = False
 
 
 def db_backend() -> str:
@@ -526,38 +563,60 @@ def db_backend() -> str:
 
 
 def connect(db_path: str | Path | None = None):
+    global _LAST_TURSO_ERROR, _TURSO_DOWN_UNTIL, _TURSO_PROBED_OK
     path = Path(db_path) if db_path else DEFAULT_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     cfg = turso_config()
-    if cfg is not None:
-        global _LAST_TURSO_ERROR
-        try:
-            import libsql
+    if cfg is not None and time.monotonic() >= _TURSO_DOWN_UNTIL:
+        sync_url, auth_token = cfg
+        holder: dict = {}
 
-            sync_url, auth_token = cfg
-            kwargs = {"timeout": 10.0}
-            if sync_url:
-                kwargs["sync_url"] = sync_url
-                kwargs["auth_token"] = auth_token
-            raw = libsql.connect(database=str(path), **kwargs)
-            conn = _LibsqlConnection(raw, sync=bool(sync_url))
-            conn.sync()
-        except Exception as exc:  # bad token / Turso down: never kill the server
-            _LAST_TURSO_ERROR = f"{exc.__class__.__name__}: {exc}"[:200]
+        def _setup() -> None:
+            try:
+                import libsql
+
+                kwargs = {"timeout": 5.0, "_check_same_thread": False}
+                if sync_url:
+                    kwargs["sync_url"] = sync_url
+                    kwargs["auth_token"] = auth_token
+                raw = libsql.connect(database=str(path), **kwargs)
+                setup_conn = _LibsqlConnection(raw, sync=bool(sync_url))
+                setup_conn.sync()
+                for pragma in ("PRAGMA foreign_keys = ON",
+                               "PRAGMA busy_timeout = 5000",
+                               "PRAGMA journal_mode = WAL"):
+                    try:
+                        setup_conn.execute(pragma).fetchall()
+                    except Exception:
+                        pass
+                _ensure_schema(setup_conn)
+                setup_conn.commit()
+                holder["conn"] = setup_conn
+            except Exception as exc:  # bad token / unreachable Turso
+                holder["error"] = exc
+
+        if sync_url and not _TURSO_PROBED_OK:
+            ok, detail = _probe_turso(sync_url, auth_token)
+            if not ok:
+                _LAST_TURSO_ERROR = detail
+                _TURSO_DOWN_UNTIL = time.monotonic() + 60.0
+                print(f"[ledgerbook] Turso/libSQL unavailable ({detail}); "
+                      f"falling back to local SQLite",
+                      file=sys.stderr, flush=True)
+            else:
+                _TURSO_PROBED_OK = True
+        if not sync_url or _TURSO_PROBED_OK:
+            _setup()
+            if "conn" in holder:
+                _LAST_TURSO_ERROR = None
+                return holder["conn"]
+            err = holder.get("error")
+            _LAST_TURSO_ERROR = (f"{err.__class__.__name__}: {err}"[:200]
+                                 if err is not None else "libsql open failed")
+            _TURSO_DOWN_UNTIL = time.monotonic() + 60.0
             print(f"[ledgerbook] Turso/libSQL unavailable "
                   f"({_LAST_TURSO_ERROR}); falling back to local SQLite",
                   file=sys.stderr, flush=True)
-        else:
-            _LAST_TURSO_ERROR = None
-            for pragma in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000",
-                           "PRAGMA journal_mode = WAL"):
-                try:
-                    conn.execute(pragma).fetchall()
-                except Exception:
-                    pass
-            _ensure_schema(conn)
-            conn.commit()
-            return conn
     sqlite_conn = sqlite3.connect(path, timeout=10.0)
     sqlite_conn.row_factory = sqlite3.Row
     sqlite_conn.execute("PRAGMA foreign_keys = ON")
