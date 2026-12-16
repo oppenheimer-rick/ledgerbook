@@ -1,0 +1,17 @@
+{
+  "name": "LedgerBook (Khata)",
+  "short_name": "LedgerBook",
+  "description": "Your personal khata and loan book — amount transferred, loans, khata entries.",
+  "id": "/mobile",
+  "start_url": "/mobile",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#151613",
+  "theme_color": "#151613",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
