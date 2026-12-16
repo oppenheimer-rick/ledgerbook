@@ -440,9 +440,10 @@ class _LibsqlConnection:
     survives container restarts and redeploys.
     """
 
-    def __init__(self, raw, sync: bool):
+    def __init__(self, raw, sync: bool, remote: bool = False):
         object.__setattr__(self, "_raw", raw)
         object.__setattr__(self, "_sync_enabled", sync)
+        object.__setattr__(self, "_remote", remote)
         object.__setattr__(self, "row_factory", None)
 
     # -- sync ---------------------------------------------------------------
@@ -455,12 +456,31 @@ class _LibsqlConnection:
 
     # -- DB-API surface used by the ledger ----------------------------------
     def execute(self, sql, parameters=()):
+        if self._remote and str(sql).strip().upper().startswith("BEGIN"):
+            # Hrana remote transactions begin implicitly on first DML;
+            # a no-op keeps BEGIN IMMEDIATE call sites working unchanged.
+            return _LibsqlCursor(self._raw.execute("SELECT 1"))
         return _LibsqlCursor(self._raw.execute(sql, parameters))
 
     def executemany(self, sql, seq_of_parameters):
         return _LibsqlCursor(self._raw.executemany(sql, seq_of_parameters))
 
     def executescript(self, script):
+        if self._remote:
+            # Remote Hrana has no executescript; run statements one by one.
+            last = None
+            buf = ""
+            for line in str(script).splitlines(keepends=True):
+                buf += line
+                if sqlite3.complete_statement(buf):
+                    stmt = buf.strip()
+                    buf = ""
+                    if stmt:
+                        last = self._raw.execute(stmt)
+            if buf.strip():
+                last = self._raw.execute(buf.strip())
+            self.commit()
+            return _LibsqlCursor(last) if last is not None else self.execute("SELECT 1")
         cur = _LibsqlCursor(self._raw.executescript(script))
         self.sync()
         return cur
@@ -549,6 +569,7 @@ def turso_config() -> tuple[str, str] | None:
 _LAST_TURSO_ERROR: str | None = None
 _TURSO_DOWN_UNTIL: float = 0.0
 _TURSO_PROBED_OK: bool = False
+_TURSO_SCHEMA_OK: bool = False
 
 
 def db_backend() -> str:
@@ -563,7 +584,7 @@ def db_backend() -> str:
 
 
 def connect(db_path: str | Path | None = None):
-    global _LAST_TURSO_ERROR, _TURSO_DOWN_UNTIL, _TURSO_PROBED_OK
+    global _LAST_TURSO_ERROR, _TURSO_DOWN_UNTIL, _TURSO_PROBED_OK, _TURSO_SCHEMA_OK
     path = Path(db_path) if db_path else DEFAULT_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     cfg = turso_config()
@@ -575,13 +596,18 @@ def connect(db_path: str | Path | None = None):
             try:
                 import libsql
 
-                kwargs = {"timeout": 5.0, "_check_same_thread": False}
                 if sync_url:
-                    kwargs["sync_url"] = sync_url
-                    kwargs["auth_token"] = auth_token
-                raw = libsql.connect(database=str(path), **kwargs)
-                setup_conn = _LibsqlConnection(raw, sync=bool(sync_url))
-                setup_conn.sync()
+                    # Remote-only Hrana connection: no local replica file to
+                    # lock or sync per connect (the replica path made every
+                    # request — including /health — pay a network sync).
+                    raw = libsql.connect(database=sync_url,
+                                         auth_token=auth_token, timeout=5.0,
+                                         _check_same_thread=False)
+                    setup_conn = _LibsqlConnection(raw, sync=False, remote=True)
+                else:
+                    raw = libsql.connect(database=str(path), timeout=5.0,
+                                         _check_same_thread=False)
+                    setup_conn = _LibsqlConnection(raw, sync=False)
                 for pragma in ("PRAGMA foreign_keys = ON",
                                "PRAGMA busy_timeout = 5000",
                                "PRAGMA journal_mode = WAL"):
@@ -589,8 +615,14 @@ def connect(db_path: str | Path | None = None):
                         setup_conn.execute(pragma).fetchall()
                     except Exception:
                         pass
-                _ensure_schema(setup_conn)
-                setup_conn.commit()
+                if sync_url and _TURSO_SCHEMA_OK:
+                    pass  # schema already ensured this process; skip re-check
+                else:
+                    _ensure_schema(setup_conn)
+                    if sync_url:
+                        globals().__setitem__("_TURSO_SCHEMA_OK", True)
+                if setup_conn.in_transaction:
+                    setup_conn.commit()
                 holder["conn"] = setup_conn
             except Exception as exc:  # bad token / unreachable Turso
                 holder["error"] = exc
