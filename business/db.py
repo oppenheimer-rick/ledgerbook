@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import calendar
 import csv
+import os
 import secrets
 import sqlite3
 from datetime import date, timedelta
@@ -368,19 +369,189 @@ _LAST_INITIALS = ["R", "K", "S", "M", "A", "D"]
 
 
 # ── connection / migrations ────────────────────────────────────────────────
-def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+class _LibsqlRow(tuple):
+    """Tuple row with sqlite3.Row-style named access (libsql returns tuples)."""
+
+    def __new__(cls, values, cols):
+        obj = super().__new__(cls, values)
+        obj._cols = tuple(cols)
+        return obj
+
+    def keys(self):
+        return list(self._cols)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return super().__getitem__(self._cols.index(key))
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (ValueError, IndexError, KeyError):
+            return default
+
+
+class _LibsqlCursor:
+    """Cursor wrapper mapping libsql tuple rows to _LibsqlRow."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    @property
+    def lastrowid(self):
+        return self._cursor.lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    def _map(self, row):
+        if row is None or not self._cursor.description:
+            return row
+        return _LibsqlRow(row, [d[0] for d in self._cursor.description])
+
+    def fetchone(self):
+        return self._map(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [self._map(r) for r in self._cursor.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _LibsqlConnection:
+    """sqlite3.Connection-shaped wrapper over a libsql connection.
+
+    Transaction semantics mirror sqlite3's legacy mode (implicit BEGIN on
+    DML, explicit BEGIN IMMEDIATE supported).  When a Turso sync URL is
+    configured the local replica syncs after every commit/script, so data
+    survives container restarts and redeploys.
+    """
+
+    def __init__(self, raw, sync: bool):
+        object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_sync_enabled", sync)
+        object.__setattr__(self, "row_factory", None)
+
+    # -- sync ---------------------------------------------------------------
+    def sync(self):
+        if self._sync_enabled:
+            try:
+                self._raw.sync()
+            except Exception:
+                pass
+
+    # -- DB-API surface used by the ledger ----------------------------------
+    def execute(self, sql, parameters=()):
+        return _LibsqlCursor(self._raw.execute(sql, parameters))
+
+    def executemany(self, sql, seq_of_parameters):
+        return _LibsqlCursor(self._raw.executemany(sql, seq_of_parameters))
+
+    def executescript(self, script):
+        cur = _LibsqlCursor(self._raw.executescript(script))
+        self.sync()
+        return cur
+
+    def commit(self):
+        self._raw.commit()
+        self.sync()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        self._raw.close()
+
+    @property
+    def in_transaction(self):
+        return self._raw.in_transaction
+
+    @property
+    def isolation_level(self):
+        return self._raw.isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        self._raw.isolation_level = value
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
+
+def turso_config() -> tuple[str, str] | None:
+    """(sync_url, auth_token) when Turso/libsql mode is configured, else None.
+
+    Enabled by LEDGER_DB_DRIVER=libsql (local replica only, no sync) or by
+    TURSO_DATABASE_URL + TURSO_AUTH_TOKEN (embedded-replica sync to Turso).
+    """
+    url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+    if url and token:
+        return url, token
+    if os.environ.get("LEDGER_DB_DRIVER", "").strip().lower() == "libsql":
+        return "", ""
+    return None
+
+
+def db_backend() -> str:
+    """'turso-libsql' when the Turso replica is configured, else 'sqlite-file'."""
+    cfg = turso_config()
+    if cfg is None:
+        return "sqlite-file"
+    return "turso-libsql" if cfg[0] else "libsql-local"
+
+
+def connect(db_path: str | Path | None = None):
     path = Path(db_path) if db_path else DEFAULT_DB
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    cfg = turso_config()
+    if cfg is not None:
+        import libsql
+
+        sync_url, auth_token = cfg
+        kwargs = {"timeout": 10.0}
+        if sync_url:
+            kwargs["sync_url"] = sync_url
+            kwargs["auth_token"] = auth_token
+        raw = libsql.connect(database=str(path), **kwargs)
+        conn = _LibsqlConnection(raw, sync=bool(sync_url))
+        conn.sync()
+        for pragma in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000",
+                       "PRAGMA journal_mode = WAL"):
+            try:
+                conn.execute(pragma).fetchall()
+            except Exception:
+                pass
+        _ensure_schema(conn)
+        conn.commit()
+        return conn
+    sqlite_conn = sqlite3.connect(path, timeout=10.0)
+    sqlite_conn.row_factory = sqlite3.Row
+    sqlite_conn.execute("PRAGMA foreign_keys = ON")
+    sqlite_conn.execute("PRAGMA busy_timeout = 5000")
     try:
-        conn.execute("PRAGMA journal_mode = WAL")
+        sqlite_conn.execute("PRAGMA journal_mode = WAL")
     except sqlite3.DatabaseError:
         pass
-    _ensure_schema(conn)
-    return conn
+    _ensure_schema(sqlite_conn)
+    return sqlite_conn
 
 
 def _table_names(conn: sqlite3.Connection) -> set[str]:

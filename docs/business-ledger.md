@@ -407,6 +407,18 @@ Import behaviour, automatically on every import:
   reads the safe hint from `GET /api/config` (`demo_login`) and shows a
   **Use demo account** button on the sign-in screen.
 
+### Persistent database via Turso/libSQL (hosted)
+
+Set `TURSO_DATABASE_URL` (libsql://…) and `TURSO_AUTH_TOKEN` and
+`business.db.connect()` uses the `libsql` driver in embedded-replica mode:
+a local SQLite replica file syncing to Turso after every commit, so signups,
+loans and backups survive restarts/redeploys (Render free disk is ephemeral).
+SQL stays SQLite dialect — no Postgres adapter rewrite. With neither var set,
+behavior is plain local `sqlite3` (tests also run under `LEDGER_DB_DRIVER=libsql`
+local mode). `GET /api/config` exposes `db_backend` (`turso-libsql` /
+`libsql-local` / `sqlite-file`) without secrets. Create the DB with
+`turso db create ledgerbook` + `turso db tokens create ledgerbook`.
+
 ### Live demo / hosted deployment
 
 For a laptop/LAN live demo (synthetic data only), run the hosted entry point:
