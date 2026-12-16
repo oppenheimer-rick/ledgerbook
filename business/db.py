@@ -21,6 +21,7 @@ import os
 import secrets
 import sqlite3
 import subprocess
+import threading
 import sys
 import time
 from datetime import date, timedelta
@@ -440,10 +441,30 @@ class _LibsqlConnection:
     survives container restarts and redeploys.
     """
 
-    def __init__(self, raw, sync: bool, remote: bool = False):
+    def _txn_acquire(self) -> None:
+        global _TXN_OWNER
+        ident = threading.get_ident()
+        if _TXN_OWNER == ident:
+            return
+        if not _TXN_LOCK.acquire(timeout=30):
+            raise TimeoutError("shared Turso connection busy (lock timeout)")
+        _TXN_OWNER = ident
+
+    def _txn_release_if_owner(self) -> None:
+        global _TXN_OWNER
+        if _TXN_OWNER == threading.get_ident():
+            _TXN_OWNER = None
+            try:
+                _TXN_LOCK.release()
+            except RuntimeError:
+                pass
+
+    def __init__(self, raw, sync: bool, remote: bool = False, shared: bool = False):
         object.__setattr__(self, "_raw", raw)
         object.__setattr__(self, "_sync_enabled", sync)
         object.__setattr__(self, "_remote", remote)
+        object.__setattr__(self, "_shared", shared)
+        object.__setattr__(self, "_closed", False)
         object.__setattr__(self, "row_factory", None)
 
     # -- sync ---------------------------------------------------------------
@@ -456,6 +477,13 @@ class _LibsqlConnection:
 
     # -- DB-API surface used by the ledger ----------------------------------
     def execute(self, sql, parameters=()):
+        if self._shared:
+            head = str(sql).strip().upper()
+            if head.startswith("BEGIN"):
+                self._txn_acquire()
+            elif head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")) \
+                    and _TXN_OWNER != threading.get_ident():
+                self._txn_acquire()
         if self._remote and str(sql).strip().upper().startswith("BEGIN"):
             # Hrana remote transactions begin implicitly on first DML;
             # a no-op keeps BEGIN IMMEDIATE call sites working unchanged.
@@ -465,6 +493,8 @@ class _LibsqlConnection:
         return _LibsqlCursor(self._raw.execute(sql, parameters))
 
     def executemany(self, sql, seq_of_parameters):
+        if self._shared and _TXN_OWNER != threading.get_ident():
+            self._txn_acquire()
         return _LibsqlCursor(self._raw.executemany(sql, seq_of_parameters))
 
     def executescript(self, script):
@@ -483,18 +513,40 @@ class _LibsqlConnection:
                 last = self._raw.execute(buf.strip())
             self.commit()
             return _LibsqlCursor(last) if last is not None else self.execute("SELECT 1")
+        if self._shared:
+            self._txn_acquire()
         cur = _LibsqlCursor(self._raw.executescript(script))
+        if self._shared:
+            if self._raw.in_transaction:
+                self._raw.commit()
+            self.sync()
+            self._txn_release_if_owner()
+            return cur
         self.sync()
         return cur
 
     def commit(self):
         self._raw.commit()
         self.sync()
+        if self._shared:
+            self._txn_release_if_owner()
 
     def rollback(self):
         self._raw.rollback()
+        if self._shared:
+            self._txn_release_if_owner()
 
     def close(self):
+        if self._shared:
+            if not self._closed:
+                object.__setattr__(self, "_closed", True)
+                if _TXN_OWNER == threading.get_ident() and self._raw.in_transaction:
+                    try:
+                        self._raw.rollback()
+                    except Exception:
+                        pass
+                    self._txn_release_if_owner()
+            return
         self._raw.close()
 
     @property
@@ -580,6 +632,22 @@ _LAST_TURSO_ERROR: str | None = None
 _TURSO_DOWN_UNTIL: float = 0.0
 _TURSO_PROBED_OK: bool = False
 _TURSO_SCHEMA_OK: bool = False
+# One long-lived libsql connection reused by every connect() in this
+# process, serialized by an RLock held from connect() to close().  This is
+# the documented Turso pattern for SQLite-shaped apps: reads are local
+# (embedded replica), writes sync on commit.  Opening a fresh replica per
+# request (sync + schema check each time) made /health take seconds and
+# flapped under Render's health checks.
+_SHARED_RAW = None
+_SHARED_KEY: tuple | None = None
+_SHARED_SCHEMA_KEY: tuple | None = None
+_CREATE_LOCK = threading.Lock()
+# Serializes write transactions on the shared connection.  Acquired at
+# BEGIN/implicit-DML, released at commit/rollback — never for a whole
+# connection lifetime, so the long-lived worker connection cannot starve
+# request handlers (reads on the local replica stay lock-free).
+_TXN_LOCK = threading.RLock()
+_TXN_OWNER: int | None = None
 
 
 def db_backend() -> str:
@@ -593,51 +661,52 @@ def db_backend() -> str:
     return "turso-libsql" if cfg[0] else "libsql-local"
 
 
+def _open_shared_libsql(path, sync_url: str, auth_token: str):
+    """Return the process-wide shared libsql raw connection (creating and
+    schema-ensuring it on first use per path/URL)."""
+    global _SHARED_RAW, _SHARED_KEY, _SHARED_SCHEMA_KEY
+    key = (str(path), sync_url or "")
+    if _SHARED_RAW is not None and _SHARED_KEY == key:
+        return _SHARED_RAW, key == _SHARED_SCHEMA_KEY
+    with _CREATE_LOCK:
+        if _SHARED_RAW is not None and _SHARED_KEY == key:
+            return _SHARED_RAW, key == _SHARED_SCHEMA_KEY
+        import libsql
+
+        if _SHARED_RAW is not None:
+            try:
+                _SHARED_RAW.close()
+            except Exception:
+                pass
+            _SHARED_RAW = None
+            _SHARED_KEY = _SHARED_SCHEMA_KEY = None
+        kwargs = {"timeout": 5.0, "_check_same_thread": False}
+        if sync_url:
+            kwargs["sync_url"] = sync_url
+            kwargs["auth_token"] = auth_token
+        raw = libsql.connect(database=str(path), **kwargs)
+        conn = _LibsqlConnection(raw, sync=bool(sync_url), shared=True)
+        conn.sync()
+        for pragma in ("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000",
+                       "PRAGMA journal_mode = WAL"):
+            try:
+                conn.execute(pragma).fetchall()
+            except Exception:
+                pass
+        _ensure_schema(conn)
+        if conn.in_transaction:
+            conn.commit()
+        _SHARED_RAW, _SHARED_KEY, _SHARED_SCHEMA_KEY = raw, key, key
+        return raw, True
+
+
 def connect(db_path: str | Path | None = None):
-    global _LAST_TURSO_ERROR, _TURSO_DOWN_UNTIL, _TURSO_PROBED_OK, _TURSO_SCHEMA_OK
+    global _LAST_TURSO_ERROR, _TURSO_DOWN_UNTIL, _TURSO_PROBED_OK, _TURSO_SCHEMA_OK, _SHARED_SCHEMA_KEY
     path = Path(db_path) if db_path else DEFAULT_DB
     path.parent.mkdir(parents=True, exist_ok=True)
     cfg = turso_config()
     if cfg is not None and time.monotonic() >= _TURSO_DOWN_UNTIL:
         sync_url, auth_token = cfg
-        holder: dict = {}
-
-        def _setup() -> None:
-            try:
-                import libsql
-
-                if sync_url:
-                    # Remote-only Hrana connection: no local replica file to
-                    # lock or sync per connect (the replica path made every
-                    # request — including /health — pay a network sync).
-                    raw = libsql.connect(database=sync_url,
-                                         auth_token=auth_token, timeout=5.0,
-                                         _check_same_thread=False)
-                    setup_conn = _LibsqlConnection(raw, sync=False, remote=True)
-                else:
-                    raw = libsql.connect(database=str(path), timeout=5.0,
-                                         _check_same_thread=False)
-                    setup_conn = _LibsqlConnection(raw, sync=False)
-                if not sync_url:
-                    for pragma in ("PRAGMA foreign_keys = ON",
-                                   "PRAGMA busy_timeout = 5000",
-                                   "PRAGMA journal_mode = WAL"):
-                        try:
-                            setup_conn.execute(pragma).fetchall()
-                        except Exception:
-                            pass
-                if sync_url and _TURSO_SCHEMA_OK:
-                    pass  # probe child ensured schema; hot path stays lazy
-                else:
-                    _ensure_schema(setup_conn)
-                    if sync_url:
-                        globals().__setitem__("_TURSO_SCHEMA_OK", True)
-                if setup_conn.in_transaction:
-                    setup_conn.commit()
-                holder["conn"] = setup_conn
-            except Exception as exc:  # bad token / unreachable Turso
-                holder["error"] = exc
-
         if sync_url and not _TURSO_PROBED_OK:
             ok, detail = _probe_turso(sync_url, auth_token)
             if not ok:
@@ -650,17 +719,17 @@ def connect(db_path: str | Path | None = None):
                 _TURSO_PROBED_OK = True
                 _TURSO_SCHEMA_OK = True
         if not sync_url or _TURSO_PROBED_OK:
-            _setup()
-            if "conn" in holder:
+            try:
+                raw, _ready = _open_shared_libsql(path, sync_url, auth_token)
+            except Exception as exc:
+                _LAST_TURSO_ERROR = f"{exc.__class__.__name__}: {exc}"[:200]
+                _TURSO_DOWN_UNTIL = time.monotonic() + 60.0
+                print(f"[ledgerbook] Turso/libSQL unavailable "
+                      f"({_LAST_TURSO_ERROR}); falling back to local SQLite",
+                      file=sys.stderr, flush=True)
+            else:
                 _LAST_TURSO_ERROR = None
-                return holder["conn"]
-            err = holder.get("error")
-            _LAST_TURSO_ERROR = (f"{err.__class__.__name__}: {err}"[:200]
-                                 if err is not None else "libsql open failed")
-            _TURSO_DOWN_UNTIL = time.monotonic() + 60.0
-            print(f"[ledgerbook] Turso/libSQL unavailable "
-                  f"({_LAST_TURSO_ERROR}); falling back to local SQLite",
-                  file=sys.stderr, flush=True)
+                return _LibsqlConnection(raw, sync=bool(sync_url), shared=True)
     sqlite_conn = sqlite3.connect(path, timeout=10.0)
     sqlite_conn.row_factory = sqlite3.Row
     sqlite_conn.execute("PRAGMA foreign_keys = ON")
