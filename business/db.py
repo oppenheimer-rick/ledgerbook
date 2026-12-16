@@ -459,7 +459,9 @@ class _LibsqlConnection:
         if self._remote and str(sql).strip().upper().startswith("BEGIN"):
             # Hrana remote transactions begin implicitly on first DML;
             # a no-op keeps BEGIN IMMEDIATE call sites working unchanged.
-            return _LibsqlCursor(self._raw.execute("SELECT 1"))
+            cur = _LibsqlCursor(self._raw.execute("SELECT 1"))
+            cur.fetchone()
+            return cur
         return _LibsqlCursor(self._raw.execute(sql, parameters))
 
     def executemany(self, sql, seq_of_parameters):
@@ -519,36 +521,44 @@ class _LibsqlConnection:
 
 
 def _probe_turso(sync_url: str, auth_token: str) -> tuple[bool, str]:
-    """Prove Turso reachability + auth from a killable subprocess.
+    """Prove Turso reachability + auth + schema from a killable subprocess.
 
-    libsql's native connect/sync can block for minutes on a bad port and
-    holds the GIL, so it cannot be guarded by a thread.  A short-lived
-    child process performing a remote SELECT 1 gives the same signal:
-    success there means the in-process replica connect will be fast.
+    libsql's native calls can block for minutes on a bad port and hold the
+    GIL, so they cannot be guarded by a thread.  A short-lived child process
+    performing a remote connect + schema ensure gives the same signal:
+    success there means in-process remote connects will be fast and the
+    schema is ready, so requests never pay schema setup on the hot path.
     """
     code = (
-        "import libsql, os\n"
-        "c = libsql.connect(database=os.environ['TURSO_DATABASE_URL'], "
+        "import os, sys\n"
+        "sys.path.insert(0, os.getcwd())\n"
+        "import libsql\n"
+        "from business.db import _LibsqlConnection, _ensure_schema\n"
+        "raw = libsql.connect(database=os.environ['TURSO_DATABASE_URL'], "
         "auth_token=os.environ['TURSO_AUTH_TOKEN'], timeout=5.0)\n"
-        "c.execute('SELECT 1').fetchone()\n"
-        "c.close()\n"
+        "conn = _LibsqlConnection(raw, sync=False, remote=True)\n"
+        "_ensure_schema(conn)\n"
+        "conn.commit()\n"
+        "conn.execute('SELECT 1').fetchone()\n"
+        "conn.close()\n"
     )
     env = dict(os.environ)
     env["TURSO_DATABASE_URL"] = sync_url
     env["TURSO_AUTH_TOKEN"] = auth_token
     try:
         result = subprocess.run(
-            [sys.executable, "-c", code], timeout=15,
+            [sys.executable, "-c", code], timeout=25,
             capture_output=True, text=True, env=env,
         )
     except subprocess.TimeoutExpired:
-        return False, "probe timed out after 15s"
+        return False, "probe timed out after 25s"
     except Exception as exc:
         return False, f"{exc.__class__.__name__}: {exc}"[:200]
     if result.returncode == 0:
         return True, ""
     tail = (result.stderr or result.stdout or "").strip().splitlines()
-    return False, (tail[-1] if tail else "probe failed")[:200]
+    lines = [ln for ln in tail if ln.strip()]
+    return False, (lines[-1] if lines else "probe failed")[:200]
 
 
 def turso_config() -> tuple[str, str] | None:
@@ -608,15 +618,16 @@ def connect(db_path: str | Path | None = None):
                     raw = libsql.connect(database=str(path), timeout=5.0,
                                          _check_same_thread=False)
                     setup_conn = _LibsqlConnection(raw, sync=False)
-                for pragma in ("PRAGMA foreign_keys = ON",
-                               "PRAGMA busy_timeout = 5000",
-                               "PRAGMA journal_mode = WAL"):
-                    try:
-                        setup_conn.execute(pragma).fetchall()
-                    except Exception:
-                        pass
+                if not sync_url:
+                    for pragma in ("PRAGMA foreign_keys = ON",
+                                   "PRAGMA busy_timeout = 5000",
+                                   "PRAGMA journal_mode = WAL"):
+                        try:
+                            setup_conn.execute(pragma).fetchall()
+                        except Exception:
+                            pass
                 if sync_url and _TURSO_SCHEMA_OK:
-                    pass  # schema already ensured this process; skip re-check
+                    pass  # probe child ensured schema; hot path stays lazy
                 else:
                     _ensure_schema(setup_conn)
                     if sync_url:
@@ -637,6 +648,7 @@ def connect(db_path: str | Path | None = None):
                       file=sys.stderr, flush=True)
             else:
                 _TURSO_PROBED_OK = True
+                _TURSO_SCHEMA_OK = True
         if not sync_url or _TURSO_PROBED_OK:
             _setup()
             if "conn" in holder:
