@@ -1,13 +1,13 @@
 {
   "appId": "com.ledgerbook.khata",
-  "appName": "LedgerBook (Khata)",
+  "appName": "GhostBook 2.5",
   "webDir": "www",
   "server": {
-    "url": "https://ledgerbook-demo.onrender.com/mobile",
+    "url": "https://ledgerbook-demo.onrender.com/ghostbook",
     "cleartext": false
   },
   "android": {
     "allowMixedContent": false
   },
-  "backgroundColor": "#151613"
+  "backgroundColor": "#0f0d1a"
 }

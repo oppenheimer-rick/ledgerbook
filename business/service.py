@@ -290,6 +290,8 @@ def _existing_payment_result(conn: sqlite3.Connection, payment: sqlite3.Row) -> 
         "customer_id": loan["customer_id"],
         "received": from_minor(payment["amount_minor"]),
         "received_minor": int(payment["amount_minor"]),
+        "method": payment["method"],
+        "paid_on": payment["paid_on"] if "paid_on" in payment.keys() else None,
         "applied_minor": applied_total,
         "unapplied": from_minor(int(payment["amount_minor"]) - applied_total),
         "unapplied_minor": int(payment["amount_minor"]) - applied_total,
@@ -301,7 +303,8 @@ def _existing_payment_result(conn: sqlite3.Connection, payment: sqlite3.Row) -> 
 def _record_payment_in_txn(conn: sqlite3.Connection, loan_id: int, amount_minor: int,
                            method: str, idempotency_key: str | None, source: str,
                            note: str | None, trace_id: str | None,
-                           *, paid_at: str | None = None, source_id: str | None = None,
+                           *, paid_at: str | None = None, paid_on: str | None = None,
+                           source_id: str | None = None,
                            provenance: dict | None = None, touch: bool = True) -> dict:
     if idempotency_key:
         existing = conn.execute(
@@ -317,13 +320,15 @@ def _record_payment_in_txn(conn: sqlite3.Connection, loan_id: int, amount_minor:
 
     now = clock.now_iso()
     prov = provenance or {}
+    stamp_paid_at = paid_at or now
+    date_fact = paid_on or stamp_paid_at[:10]
     cur = conn.execute(
-        "INSERT INTO payments (loan_id, amount_minor, currency, method, paid_at,"
+        "INSERT INTO payments (loan_id, amount_minor, currency, method, paid_at, paid_on,"
         " idempotency_key, source, source_id, note, exported_at, received_at,"
         " imported_at, data_updated_at, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (loan["id"], amount_minor, loan["currency"], method,
-         paid_at or now, idempotency_key, source, source_id, note,
+         stamp_paid_at, date_fact, idempotency_key, source, source_id, note,
          prov.get("exported_at"), prov.get("received_at"), prov.get("imported_at"),
          prov.get("data_updated_at"), now),
     )
@@ -359,6 +364,8 @@ def _record_payment_in_txn(conn: sqlite3.Connection, loan_id: int, amount_minor:
         "customer_id": loan["customer_id"],
         "received": from_minor(amount_minor),
         "received_minor": amount_minor,
+        "method": method,
+        "paid_on": date_fact,
         "applied_minor": amount_minor - remaining,
         "unapplied": from_minor(remaining),
         "unapplied_minor": remaining,
@@ -415,6 +422,7 @@ def record_payment(conn: sqlite3.Connection, loan_id: int, amount: float,
 
 def record_imported_payment(conn: sqlite3.Connection, loan_id: int, amount_minor: int,
                             *, method: str = "ghostbook", paid_at: str | None = None,
+                            paid_on: str | None = None,
                             source: str = "ghostbook", source_id: str | None = None,
                             idempotency_key: str | None = None, note: str | None = None,
                             provenance: dict | None = None, trace_id: str | None = None,
@@ -429,7 +437,8 @@ def record_imported_payment(conn: sqlite3.Connection, loan_id: int, amount_minor
     return _record_payment_in_txn(
         conn, int(loan_id), int(amount_minor), method or "ghostbook",
         idempotency_key, source, note, trace_id,
-        paid_at=paid_at, source_id=source_id, provenance=provenance, touch=touch,
+        paid_at=paid_at, paid_on=paid_on, source_id=source_id,
+        provenance=provenance, touch=touch,
     )
 
 

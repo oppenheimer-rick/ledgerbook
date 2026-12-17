@@ -5,6 +5,7 @@ server is called, and the scripted model drives the real GenericAgentLoop.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -339,11 +340,13 @@ class NotificationWorkerTests(TempBook):
     def test_worker_retries_with_backoff_then_dead_letters(self):
         notify.run_due_scan(self.conn, days_ahead=7, scope="upcoming", created_by="test")
         failing = FailingAdapter()
+        base = clock.parse_iso(clock.now_iso()) + timedelta(seconds=10)
         first = worker.drain_worker(self.db_path, adapter=failing, max_jobs=1,
-                                    now="2026-12-16T10:00:00Z")
+                                    now=clock.to_iso(base))
         self.assertEqual(first[0]["status"], "failed")
         self.assertEqual(first[0]["attempt"], 1)
-        self.assertEqual(first[0]["next_attempt_at"], "2026-12-16T10:00:05Z")
+        self.assertEqual(first[0]["next_attempt_at"],
+                         clock.to_iso(base + timedelta(seconds=5)))
         row = self.conn.execute("SELECT state, next_attempt_at, last_error FROM deliveries").fetchone()
         self.assertEqual(row["state"], "failed")
         self.assertEqual(row["last_error"], "simulated adapter outage")
@@ -351,13 +354,13 @@ class NotificationWorkerTests(TempBook):
 
         # Not ready yet at the same timestamp, so nothing is claimed.
         self.assertEqual(worker.drain_worker(self.db_path, adapter=failing, max_jobs=1,
-                                             now="2026-12-16T10:00:04Z"), [])
+                                             now=clock.to_iso(base + timedelta(seconds=4))), [])
         second = worker.drain_worker(self.db_path, adapter=failing, max_jobs=1,
-                                     now="2026-12-16T10:00:05Z")
+                                     now=clock.to_iso(base + timedelta(seconds=5)))
         self.assertEqual(second[0]["status"], "failed")
         self.assertEqual(second[0]["attempt"], 2)
         third = worker.drain_worker(self.db_path, adapter=failing, max_jobs=1,
-                                    now="2026-12-16T10:00:16Z")
+                                    now=clock.to_iso(base + timedelta(seconds=16)))
         self.assertEqual(third[0]["status"], "dead")
         self.assertEqual(self.conn.execute("SELECT state FROM deliveries").fetchone()["state"], "dead")
         self.assertEqual(self.conn.execute("SELECT state FROM notifications").fetchone()["state"], "dead")
@@ -369,8 +372,9 @@ class NotificationWorkerTests(TempBook):
 
     def test_adapter_exception_is_recorded_as_failed_attempt(self):
         notify.run_due_scan(self.conn, days_ahead=7, scope="upcoming", created_by="test")
+        base = clock.parse_iso(clock.now_iso()) + timedelta(seconds=10)
         outcomes = worker.drain_worker(self.db_path, adapter=FailingAdapter(raise_error=True), max_jobs=1,
-                                       now="2026-12-16T10:00:00Z")
+                                       now=clock.to_iso(base))
         self.assertEqual(outcomes[0]["status"], "failed")
         self.assertIn("RuntimeError: adapter exploded", outcomes[0]["detail"])
 
@@ -887,7 +891,7 @@ class ApiTests(unittest.TestCase):
 
         health = self.client.get("/health")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.json()["schema_version"], 4)
+        self.assertEqual(health.json()["schema_version"], db.SCHEMA_VERSION)
         self.assertTrue(health.json()["demo"])
 
         summary = self.client.get("/summary")
@@ -1745,6 +1749,928 @@ class GhostBookImportAndMobileTests(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(cli.main(["--db", str(cli_db), "status"]), 0)
         self.assertIn("last_phone_import", json.loads(out.getvalue()))
+
+
+class GhostBook25Tests(unittest.TestCase):
+    """Owner app rebuilt on the server ledger: parties, loans, reports, backup."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        from business.api import create_app
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "gb25.sqlite3"
+        self.app = create_app(str(self.db_path), start_worker=False)
+        self.client = TestClient(self.app)
+        conn = db.connect(self.db_path)
+        try:
+            clock.set_business_date(conn, TODAY)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _db(self):
+        return db.connect(self.db_path)
+
+    def _party(self, **payload):
+        payload.setdefault("name", "Asha Verma")
+        response = self.client.post("/api/ghostbook/parties", json=payload)
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()
+
+    def _loan(self, customer_id, **payload):
+        body = {
+            "customer_id": customer_id,
+            "principal_minor": 1000000,
+            "rate_type": "flat",
+            "rate": 2,
+            "rate_unit": "month",
+            "freq": "monthly",
+            "count": 2,
+            "loan_date": "2026-12-01",
+            "start_date": "2026-12-16",
+        }
+        body.update(payload)
+        response = self.client.post("/api/ghostbook/loans", json=body)
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()
+
+    def test_owner_pages_and_config(self):
+        for path in ("/ghostbook", "/owner"):
+            page = self.client.get(path)
+            self.assertEqual(page.status_code, 200, path)
+            self.assertIn("/static/ghostbook25.css", page.text)
+            self.assertIn("/static/ghostbook25.js", page.text)
+            self.assertIn("ledgerbook-mark.svg", page.text)
+        self.assertEqual(self.client.get("/static/ghostbook25.css").status_code, 200)
+        self.assertEqual(self.client.get("/static/ghostbook25.js").status_code, 200)
+        config = self.client.get("/api/config").json()
+        self.assertEqual(config["ghostbook_owner_app"], "/ghostbook")
+        self.assertEqual(config["ghostbook_api"], "/api/ghostbook")
+        # Existing customer and control-room surfaces remain intact.
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/mobile").status_code, 200)
+        self.assertEqual(self.client.get("/device/abc").status_code, 200)
+
+    def test_party_khata_crud_and_delete_cascade(self):
+        dashboard = self.client.get("/api/ghostbook/dashboard").json()
+        self.assertTrue(dashboard["first_run"])
+        self.assertEqual(dashboard["business"], "My Business")
+
+        asha = self._party(phone="98765 43210", opening_minor=150000,
+                           date="2026-12-10")
+        party_id = asha["id"]
+        self.assertEqual(asha["balance_minor"], 150000)
+        self.assertEqual(asha["party"]["balance_label"], "You'll get")
+        self.assertEqual(asha["party"]["balance_class"], "get")
+        self.assertEqual(len(asha["entries"]), 1)
+        opening = asha["entries"][0]
+        self.assertEqual(opening["kind"], "gave")
+        self.assertEqual(opening["amount_minor"], 150000)
+        self.assertEqual(opening["note"], "Opening balance")
+        self.assertEqual(opening["date"], "2026-12-10")
+        self.assertIn("Asha Verma", asha["message"])
+        self.assertIn("1,500", asha["message"])
+        self.assertIn("Opening balance", asha["statement"])
+        conn = self._db()
+        try:
+            mobile_row = conn.execute(
+                "SELECT * FROM mobile_users WHERE customer_id = ?", (party_id,)
+            ).fetchone()
+            self.assertIsNotNone(mobile_row)
+            self.assertEqual(mobile_row["phone_normalized"], "919876543210")
+        finally:
+            conn.close()
+
+        supplier = self._party(name="Ravi Traders", type="supplier",
+                               opening_kind="got", opening_minor=50000)
+        self.assertEqual(supplier["balance_minor"], -50000)
+        self.assertEqual(supplier["party"]["balance_label"], "You'll give")
+        self.assertEqual(supplier["party"]["balance_class"], "give")
+
+        listing = self.client.get("/api/ghostbook/parties").json()
+        self.assertEqual(listing["count"], 2)
+        self.assertEqual(listing["summary"]["get_minor"], 150000)
+        self.assertEqual(listing["summary"]["give_minor"], 50000)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/parties", params={"type": "supplier"}).json()["count"], 1)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/parties", params={"q": "asha"}).json()["count"], 1)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/parties", params={"type": "bad"}).status_code, 400)
+
+        updated = self.client.patch(f"/api/ghostbook/parties/{party_id}", json={
+            "name": "Asha V", "address": "MG Road", "phone": "",
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["name"], "Asha V")
+        self.assertEqual(updated.json()["phone"], "")
+        self.assertEqual(updated.json()["address"], "MG Road")
+
+        e1 = self.client.post(f"/api/ghostbook/parties/{party_id}/entries", json={
+            "kind": "gave", "amount_minor": 20000, "note": "cash",
+            "date": "2026-12-11",
+        })
+        self.assertEqual(e1.status_code, 201, e1.text)
+        e1_id = e1.json()["id"]
+        e2 = self.client.post(f"/api/ghostbook/parties/{party_id}/entries", json={
+            "kind": "got", "amount_minor": 50000, "note": "repayment",
+            "date": "2026-12-12",
+        })
+        self.assertEqual(e2.status_code, 201, e2.text)
+        e2_id = e2.json()["id"]
+        detail = self.client.get(f"/api/ghostbook/parties/{party_id}").json()
+        self.assertEqual(detail["balance_minor"], 120000)
+        self.assertEqual([e["id"] for e in detail["entries"]], [e2_id, e1_id, opening["id"]])
+        self.assertEqual(detail["entries"][0]["running_balance_minor"], 120000)
+        self.assertEqual(detail["entries"][1]["running_balance_minor"], 170000)
+        self.assertEqual(detail["entries"][2]["running_balance_minor"], 150000)
+
+        patched = self.client.patch(f"/api/ghostbook/entries/{e1_id}", json={
+            "kind": "got", "amount_minor": 30000, "note": "adjusted",
+            "date": "2026-12-13",
+        })
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["amount_minor"], 30000)
+        self.assertEqual(patched.json()["kind"], "got")
+        detail = self.client.get(f"/api/ghostbook/parties/{party_id}").json()
+        self.assertEqual(detail["balance_minor"], 70000)
+        self.assertEqual(self.client.delete(
+            f"/api/ghostbook/entries/{e1_id}").status_code, 200)
+        detail = self.client.get(f"/api/ghostbook/parties/{party_id}").json()
+        self.assertEqual(detail["balance_minor"], 100000)
+        self.assertEqual(len(detail["entries"]), 2)
+
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/parties/{party_id}/entries",
+            json={"kind": "gave", "amount_minor": 0}).status_code, 422)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/parties/99999/entries",
+            json={"kind": "gave", "amount_minor": 1000}).status_code, 404)
+        self.assertEqual(self.client.patch(
+            "/api/ghostbook/entries/99999", json={"note": "x"}).status_code, 404)
+
+        # Deleting a party removes loans, payments, khata, devices and outbox data.
+        loan = self._loan(party_id)
+        loan_id = loan["id"]
+        pay = self.client.post(f"/api/ghostbook/loans/{loan_id}/payments", json={
+            "amount_minor": 100000, "method": "Cash", "date": "2026-12-16",
+        })
+        self.assertEqual(pay.status_code, 200, pay.text)
+        conn = self._db()
+        try:
+            inst_id = conn.execute(
+                "SELECT id FROM installments WHERE loan_id = ? ORDER BY seq",
+                (loan_id,),
+            ).fetchone()["id"]
+            nid = conn.execute(
+                "INSERT INTO notifications (customer_id, installment_id, kind, channel,"
+                " body, dedupe_key) VALUES (?, ?, 'due', 'local_inbox', 'hello', 'cascade-1')",
+                (party_id, inst_id),
+            ).lastrowid
+            did = conn.execute(
+                "INSERT INTO deliveries (notification_id, channel, state, next_attempt_at)"
+                " VALUES (?, 'local_inbox', 'queued', '2026-12-16T00:00:00Z')",
+                (nid,),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO delivery_attempts (delivery_id, attempt_no, outcome, started_at)"
+                " VALUES (?, 1, 'ok', '2026-12-16T00:00:00Z')", (did,)
+            )
+            conn.execute(
+                "INSERT INTO device_inbox (delivery_id, customer_id, notification_id,"
+                " body, kind) VALUES (?, ?, ?, 'hello', 'due')",
+                (did, party_id, nid),
+            )
+            conn.execute(
+                "INSERT INTO devices (customer_id, token) VALUES (?, 'pair-token-1')",
+                (party_id,),
+            )
+            conn.execute(
+                "INSERT INTO mobile_sessions (token, user_id, created_at)"
+                " SELECT 'sess-1', id, '2026-12-16T00:00:00Z' FROM mobile_users"
+                " WHERE customer_id = ?", (party_id,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        deleted = self.client.delete(f"/api/ghostbook/parties/{party_id}")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertTrue(deleted.json()["deleted"])
+        self.assertEqual(deleted.json()["loans_deleted"], 1)
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM customers WHERE id = ?",
+                (party_id,)).fetchone()["n"], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM khata_entries WHERE customer_id = ?",
+                (party_id,)).fetchone()["n"], 0)
+            for table in ("loans", "installments", "payments",
+                          "payment_allocations", "mobile_users",
+                          "mobile_sessions", "devices", "device_inbox",
+                          "notifications", "deliveries", "delivery_attempts"):
+                self.assertEqual(
+                    conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"], 0,
+                    table,
+                )
+        finally:
+            conn.close()
+        self.assertEqual(self.client.get(
+            f"/api/ghostbook/parties/{party_id}").status_code, 404)
+        self.assertEqual(self.client.get(
+            f"/api/ghostbook/loans/{loan_id}").status_code, 404)
+
+    def test_loan_lifecycle_payments_charges_settlement_and_cascade(self):
+        asha = self._party()
+        cid = asha["id"]
+        supplier = self._party(name="Vendor", type="supplier")
+
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": 99999, "principal_minor": 100000, "count": 1,
+            "start_date": "2026-12-16"}).status_code, 404)
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": supplier["id"], "principal_minor": 100000, "count": 1,
+            "start_date": "2026-12-16"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": cid, "principal_minor": 100000, "count": 1,
+            "loan_date": "2026-12-16", "start_date": "2026-12-10"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": cid, "principal_minor": 100000, "count": 1,
+            "fee_minor": 100000, "loan_date": "2026-12-16",
+            "start_date": "2026-12-16"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": cid, "principal_minor": 100000, "rate": 2000,
+            "count": 1, "start_date": "2026-12-16"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/ghostbook/loans", json={
+            "customer_id": cid, "principal_minor": 100000, "count": 0,
+            "start_date": "2026-12-16"}).status_code, 422)
+
+        loan = self._loan(
+            cid, principal_minor=1000000, rate_type="flat", rate=2,
+            rate_unit="month", freq="monthly", count=3,
+            loan_date="2026-12-01", start_date="2026-12-16",
+            fee_minor=5000, late_fee_minor=10000,
+            guarantor_name="Ravi", guarantor_phone="98765 00000",
+            collateral="Bike", notes="first loan",
+        )
+        loan_id = loan["id"]
+        self.assertEqual(loan["first_due_date"], "2026-12-16")
+        self.assertEqual(loan["last_due_date"], "2027-02-16")
+        self.assertEqual(loan["total_minor"], 1060000)
+        self.assertEqual(loan["total_interest_minor"], 60000)
+        self.assertEqual(loan["payable_minor"], 1060000)
+        self.assertEqual(loan["outstanding_minor"], 1060000)
+        self.assertEqual(loan["due_today_minor"], 353300)
+        self.assertEqual(loan["overdue_minor"], 0)
+        self.assertEqual(loan["emi_minor"], 353300)
+        self.assertEqual(loan["badge"], "Due today")
+        self.assertEqual(loan["pct"], 0)
+        self.assertEqual(loan["next"]["seq"], 1)
+        self.assertEqual(loan["guarantor"]["name"], "Ravi")
+        self.assertEqual(loan["collateral"], "Bike")
+        self.assertEqual(loan["notes"], "first loan")
+        self.assertIn("Asha Verma", loan["message"])
+        self.assertEqual(len(loan["schedule"]), 3)
+        self.assertEqual([r["amount_minor"] for r in loan["schedule"]],
+                         [353300, 353300, 353400])
+        self.assertEqual([r["interest_minor"] for r in loan["schedule"]],
+                         [20000, 20000, 20000])
+        self.assertEqual(sum(r["principal_minor"] for r in loan["schedule"]), 1000000)
+        self.assertTrue(loan["schedule"][0]["state"] == "today")
+        self.assertEqual(loan["settlement"]["outstanding_minor"], 1060000)
+        self.assertEqual(loan["settlement"]["future_interest_minor"], 60000)
+        self.assertEqual(loan["settlement"]["principal_only_minor"], 1000000)
+        self.assertIn("Loan statement", loan["statement"])
+        self.assertIn("Outstanding", loan["statement"])
+
+        listing = self.client.get("/api/ghostbook/loans").json()
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["counts"],
+                         {"active": 1, "overdue": 0, "closed": 0, "all": 1})
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/loans", params={"q": "asha"}).json()["count"], 1)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/loans", params={"q": "zzzz"}).json()["count"], 0)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/loans", params={"filter": "bad"}).status_code, 400)
+
+        headers = {"Idempotency-Key": "gb-pay-1"}
+        pay = self.client.post(f"/api/ghostbook/loans/{loan_id}/payments", json={
+            "amount_minor": 200000, "method": "UPI", "date": "2026-12-16",
+            "note": "part",
+        }, headers=headers)
+        self.assertEqual(pay.status_code, 200, pay.text)
+        body = pay.json()
+        payment_id = body["payment_id"]
+        self.assertFalse(body["payment"]["idempotent_replay"])
+        self.assertEqual(body["payment"]["paid_on"], "2026-12-16")
+        self.assertEqual(body["loan"]["paid_minor"], 200000)
+        self.assertEqual(body["loan"]["outstanding_minor"], 860000)
+        self.assertEqual(body["loan"]["interest_collected_minor"], 11322)
+        self.assertEqual(body["loan"]["schedule"][0]["paid_minor"], 200000)
+        self.assertEqual(body["loan"]["schedule"][0]["left_minor"], 153300)
+        self.assertIn("Asha Verma", body["receipt_message"])
+        self.assertIn("2,000", body["receipt_message"])
+
+        replay = self.client.post(f"/api/ghostbook/loans/{loan_id}/payments", json={
+            "amount_minor": 200000, "method": "UPI", "date": "2026-12-16",
+            "note": "part",
+        }, headers=headers)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json()["payment_id"], payment_id)
+        self.assertTrue(replay.json()["payment"]["idempotent_replay"])
+        self.assertEqual(replay.json()["loan"]["paid_minor"], 200000)
+        detail = self.client.get(f"/api/ghostbook/loans/{loan_id}").json()
+        self.assertEqual(len(detail["payments"]), 1)
+        receipt = self.client.get(f"/api/ghostbook/payments/{payment_id}/receipt")
+        self.assertEqual(receipt.status_code, 200)
+        self.assertIn("Asha Verma", receipt.json()["message"])
+        self.assertEqual(receipt.json()["loan"]["id"], loan_id)
+
+        over = self.client.post(f"/api/ghostbook/loans/{loan_id}/payments", json={
+            "amount_minor": 9999999, "method": "Cash", "date": "2026-12-16",
+        })
+        self.assertEqual(over.status_code, 400)
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/loans/{loan_id}/payments",
+            json={"amount_minor": 0}).status_code, 422)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/loans/99999/payments",
+            json={"amount_minor": 1000}).status_code, 404)
+
+        final = self.client.post(f"/api/ghostbook/loans/{loan_id}/payments", json={
+            "amount_minor": 860000, "method": "Bank", "date": "2026-12-16",
+        })
+        self.assertEqual(final.status_code, 200, final.text)
+        final_id = final.json()["payment_id"]
+        self.assertEqual(final.json()["loan"]["status"], "closed")
+        self.assertEqual(final.json()["loan"]["closed_on"], "2026-12-16")
+        self.assertEqual(final.json()["loan"]["outstanding_minor"], 0)
+        self.assertEqual(final.json()["loan"]["pct"], 100)
+        self.assertEqual(final.json()["loan"]["badge"], "Closed")
+        self.assertTrue(all(r["state"] == "paid"
+                            for r in final.json()["loan"]["schedule"]))
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/loans", params={"filter": "closed"}).json()["count"], 1)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/loans", params={"filter": "active"}).json()["count"], 0)
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/loans/{loan_id}/payments",
+            json={"amount_minor": 100, "date": "2026-12-16"}).status_code, 400)
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/loans/{loan_id}/charges",
+            json={"amount_minor": 100}).status_code, 400)
+
+        # Deleting a payment re-syncs the loan back to active.
+        reopened_by_delete = self.client.delete(f"/api/ghostbook/payments/{final_id}")
+        self.assertEqual(reopened_by_delete.status_code, 200, reopened_by_delete.text)
+        self.assertEqual(reopened_by_delete.json()["status"], "active")
+        self.assertIsNone(reopened_by_delete.json()["closed_on"])
+        self.assertEqual(reopened_by_delete.json()["paid_minor"], 200000)
+        self.assertEqual(reopened_by_delete.json()["outstanding_minor"], 860000)
+
+        charge = self.client.post(f"/api/ghostbook/loans/{loan_id}/charges", json={
+            "amount_minor": 5000, "note": "Late fee", "date": "2026-12-16",
+        })
+        self.assertEqual(charge.status_code, 200, charge.text)
+        charge_id = charge.json()["charge_id"]
+        charged = self.client.get(f"/api/ghostbook/loans/{loan_id}").json()
+        self.assertEqual(charged["charges_minor"], 5000)
+        self.assertEqual(charged["charges_due_minor"], 5000)
+        self.assertEqual(charged["outstanding_minor"], 865000)
+        self.assertEqual(charged["charges"][0]["note"], "Late fee")
+        removed = self.client.delete(f"/api/ghostbook/charges/{charge_id}")
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(removed.json()["charges_minor"], 0)
+        self.assertEqual(removed.json()["outstanding_minor"], 860000)
+
+        patched = self.client.patch(f"/api/ghostbook/loans/{loan_id}", json={
+            "late_fee_minor": 15000, "guarantor_name": "Suresh",
+            "guarantor_phone": "9000000000", "collateral": "",
+            "notes": "updated",
+        })
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["late_fee_minor"], 15000)
+        self.assertEqual(patched.json()["guarantor"]["name"], "Suresh")
+        self.assertEqual(patched.json()["collateral"], "")
+        self.assertEqual(patched.json()["notes"], "updated")
+        cleared = self.client.patch(f"/api/ghostbook/loans/{loan_id}", json={
+            "guarantor": None,
+        })
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertIsNone(cleared.json()["guarantor"])
+
+        # Settlement with a waiver, reopen, then full settlement.
+        settle_loan = self._loan(cid, loan_date="2026-12-01",
+                                 start_date="2026-12-16", count=2)
+        sid = settle_loan["id"]
+        self.assertEqual(settle_loan["settlement"]["outstanding_minor"], 1040000)
+        self.assertEqual(settle_loan["settlement"]["future_interest_minor"], 40000)
+        self.assertEqual(settle_loan["settlement"]["principal_only_minor"], 1000000)
+        settled = self.client.post(f"/api/ghostbook/loans/{sid}/settle", json={
+            "amount_minor": 900000, "method": "Cash", "date": "2026-12-16",
+            "note": "settle",
+        })
+        self.assertEqual(settled.status_code, 200, settled.text)
+        sbody = settled.json()
+        self.assertEqual(sbody["settlement"], {
+            "outstanding_before_minor": 1040000,
+            "future_interest_minor": 40000,
+            "principal_only_minor": 1000000,
+            "amount_received_minor": 900000,
+            "waived_minor": 140000,
+            "date": "2026-12-16",
+        })
+        self.assertEqual(sbody["loan"]["status"], "closed")
+        self.assertEqual(sbody["loan"]["waived_minor"], 140000)
+        self.assertEqual(sbody["loan"]["closed_on"], "2026-12-16")
+        self.assertIn("settle", sbody["receipt_message"])
+        settle_payment_id = sbody["payment"]["payment_id"]
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/loans/{sid}/settle", json={}).status_code, 400)
+        reopened = self.client.post(f"/api/ghostbook/loans/{sid}/reopen")
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+        self.assertEqual(reopened.json()["status"], "active")
+        self.assertIsNone(reopened.json()["closed_on"])
+        self.assertEqual(reopened.json()["waived_minor"], 0)
+        self.assertEqual(reopened.json()["outstanding_minor"], 140000)
+        self.assertEqual(self.client.delete(
+            f"/api/ghostbook/payments/{settle_payment_id}").json()["outstanding_minor"],
+            1040000)
+        full = self.client.post(f"/api/ghostbook/loans/{sid}/settle", json={
+            "date": "2026-12-16",
+        })
+        self.assertEqual(full.status_code, 200, full.text)
+        self.assertEqual(full.json()["settlement"]["amount_received_minor"], 1040000)
+        self.assertEqual(full.json()["settlement"]["waived_minor"], 0)
+        self.assertEqual(full.json()["loan"]["status"], "closed")
+        reopened_again = self.client.post(f"/api/ghostbook/loans/{sid}/reopen")
+        self.assertEqual(reopened_again.status_code, 200, reopened_again.text)
+        self.assertEqual(reopened_again.json()["status"], "active")
+        self.assertEqual(self.client.post(
+            f"/api/ghostbook/loans/{sid}/reopen").status_code, 400)
+
+        # Deleting the first loan removes its installments/payments/charges.
+        self.client.post(f"/api/ghostbook/loans/{loan_id}/charges", json={
+            "amount_minor": 1000, "note": "Fee",
+        })
+        deleted = self.client.delete(f"/api/ghostbook/loans/{loan_id}")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM loans WHERE id = ?",
+                (loan_id,)).fetchone()["n"], 0)
+            for table in ("installments", "loan_charges", "payments"):
+                self.assertEqual(conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table} WHERE loan_id = ?",
+                    (loan_id,)).fetchone()["n"], 0, table)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM payment_allocations WHERE payment_id = ?",
+                (payment_id,)).fetchone()["n"], 0)
+        finally:
+            conn.close()
+        self.assertEqual(self.client.get(
+            f"/api/ghostbook/loans/{loan_id}").status_code, 404)
+
+        # Legacy imported rows without principal/interest breakdown are backfilled.
+        legacy = self._loan(cid, loan_date="2026-12-01",
+                            start_date="2026-12-16", count=2)
+        conn = self._db()
+        try:
+            conn.execute(
+                "UPDATE installments SET principal_minor = 0, interest_minor = 0"
+                " WHERE loan_id = ?", (legacy["id"],)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        backfilled = self.client.get(f"/api/ghostbook/loans/{legacy['id']}").json()
+        self.assertEqual(sum(r["principal_minor"] for r in backfilled["schedule"]),
+                         1000000)
+        self.assertEqual(sum(r["interest_minor"] for r in backfilled["schedule"]),
+                         40000)
+
+    def test_dashboard_collections_reports_and_emi(self):
+        empty = self.client.get("/api/ghostbook/dashboard").json()
+        self.assertTrue(empty["first_run"])
+        self.assertEqual(empty["active_loans"], 0)
+        self.assertEqual(len(empty["months"]), 6)
+        self.assertEqual(empty["months"][-1]["key"], "2026-12")
+
+        ravi = self._party(name="Ravi", opening_minor=100000, date="2026-12-10")
+        vendor = self._party(name="Vendor", type="supplier",
+                             opening_kind="got", opening_minor=50000,
+                             date="2026-12-10")
+
+        # Loan 1: first due on 2026-12-10, six days overdue on 2026-12-16.
+        loan1 = self._loan(
+            ravi["id"], principal_minor=1000000, rate_type="flat", rate=12,
+            rate_unit="year", freq="monthly", count=2,
+            loan_date="2026-12-01", start_date="2026-12-10",
+        )
+        loan2 = self._loan(
+            ravi["id"], principal_minor=500000, rate_type="none", rate=0,
+            rate_unit="month", freq="monthly", count=1,
+            loan_date="2026-12-16", start_date="2026-12-16",
+        )
+        loan3 = self._loan(
+            ravi["id"], principal_minor=300000, rate_type="none", rate=0,
+            rate_unit="month", freq="monthly", count=1,
+            loan_date="2026-12-16", start_date="2026-12-20",
+        )
+        self.assertEqual(loan1["days_over"], 6)
+        self.assertEqual(loan1["overdue_minor"], loan1["schedule"][0]["amount_minor"])
+        self.assertEqual(loan2["due_today_minor"], 500000)
+
+        board = self.client.get("/api/ghostbook/dashboard").json()
+        self.assertFalse(board["first_run"])
+        self.assertEqual(board["as_of"], "2026-12-16")
+        self.assertEqual(board["active_loans"], 3)
+        self.assertEqual(
+            board["loans_outstanding_minor"],
+            loan1["outstanding_minor"] + 500000 + 300000,
+        )
+        self.assertEqual(board["loans_overdue_minor"], loan1["overdue_minor"])
+        self.assertEqual(board["due_today_minor"], 500000)
+        self.assertEqual(board["khata_get_minor"], 100000)
+        self.assertEqual(board["khata_give_minor"], 50000)
+        self.assertEqual([i["id"] for i in board["overdue"]], [loan1["id"]])
+        self.assertEqual([i["id"] for i in board["due_today"]], [loan2["id"]])
+        self.assertEqual(board["months"][-1]["value_minor"], 0)
+
+        paid = self.client.post(f"/api/ghostbook/loans/{loan1['id']}/payments", json={
+            "amount_minor": 200000, "method": "UPI", "date": "2026-12-16",
+        })
+        self.assertEqual(paid.status_code, 200, paid.text)
+        board = self.client.get("/api/ghostbook/dashboard").json()
+        self.assertEqual(board["collected_month_minor"], 200000)
+        self.assertEqual(board["months"][-1]["key"], "2026-12")
+        self.assertEqual(board["months"][-1]["value_minor"], 200000)
+        self.assertGreater(board["interest_earned_minor"], 0)
+
+        collections = self.client.get("/api/ghostbook/collections",
+                                      params={"days": 7}).json()
+        self.assertEqual(collections["as_of"], "2026-12-16")
+        self.assertEqual([i["id"] for i in collections["overdue"]], [loan1["id"]])
+        loan1_now = self.client.get(f"/api/ghostbook/loans/{loan1['id']}").json()
+        self.assertEqual(collections["overdue"][0]["amount_minor"],
+                         loan1_now["overdue_minor"])
+        self.assertEqual(loan1_now["overdue_minor"],
+                         loan1["overdue_minor"] - 200000)
+        self.assertEqual([i["id"] for i in collections["due_today"]], [loan2["id"]])
+        self.assertEqual(collections["due_today"][0]["amount_minor"], 500000)
+        self.assertEqual(len(collections["upcoming"]), 1)
+        upcoming = collections["upcoming"][0]
+        self.assertEqual(upcoming["loan_id"], loan3["id"])
+        self.assertEqual(upcoming["amount_minor"], 300000)
+        self.assertEqual(upcoming["due_date"], "2026-12-20")
+        self.assertEqual(upcoming["relative_day"], "in 4 days")
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/collections", params={"days": 0}).status_code, 422)
+
+        report = self.client.get("/api/ghostbook/report",
+                                 params={"range": "month", "type": "all"}).json()
+        self.assertEqual(report["from"], "2026-12-01")
+        self.assertEqual(report["to"], "2026-12-16")
+        self.assertEqual(report["as_of"], "2026-12-16")
+        self.assertEqual(report["loans"]["lent_minor"], 1800000)
+        self.assertEqual(report["loans"]["loans_count"], 3)
+        self.assertEqual(report["loans"]["collected_minor"], 200000)
+        self.assertGreater(report["loans"]["interest_approx_minor"], 0)
+        self.assertEqual(report["loans"]["waived_minor"], 0)
+        self.assertEqual(report["khata"], {"gave_minor": 100000, "got_minor": 50000})
+        self.assertEqual(len(report["transactions"]["payments"]), 1)
+        self.assertEqual(len(report["transactions"]["entries"]), 2)
+        self.assertEqual(report["transactions"]["count"], 3)
+        self.assertIn("LOANS", report["summary_text"])
+        self.assertIn("KHATA", report["summary_text"])
+        self.assertIn("18,000", report["summary_text"])
+
+        supplier_report = self.client.get("/api/ghostbook/report", params={
+            "range": "month", "type": "supplier"}).json()
+        self.assertEqual(supplier_report["khata"], {"gave_minor": 0, "got_minor": 50000})
+        self.assertEqual(len(supplier_report["transactions"]["entries"]), 1)
+        self.assertEqual(
+            supplier_report["transactions"]["entries"][0]["party_name"], "Vendor")
+
+        custom = self.client.get("/api/ghostbook/report", params={
+            "range": "custom", "date_from": "2026-12-10", "date_to": "2026-12-10",
+        }).json()
+        self.assertEqual(custom["loans"]["loans_count"], 0)
+        self.assertEqual(custom["loans"]["collected_minor"], 0)
+        self.assertEqual(custom["khata"]["gave_minor"], 100000)
+        self.assertEqual(custom["khata"]["got_minor"], 50000)
+        self.assertEqual(custom["transactions"]["count"], 2)
+
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/report", params={"range": "bad"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/ghostbook/report", params={
+            "range": "custom", "date_from": "2026-12-16",
+            "date_to": "2026-12-10"}).status_code, 400)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/report", params={"type": "bad"}).status_code, 400)
+
+        emi = self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 1000000, "rate_type": "flat", "rate": 2,
+            "rate_unit": "month", "freq": "monthly", "count": 12,
+            "start_date": "2026-12-16",
+        })
+        self.assertEqual(emi.status_code, 200, emi.text)
+        e = emi.json()
+        self.assertEqual(e["total_interest_minor"], 240000)
+        self.assertEqual(e["total_payable_minor"], 1240000)
+        self.assertEqual(len(e["schedule"]), 12)
+        self.assertEqual(sum(r["amount_minor"] for r in e["schedule"]), 1240000)
+        self.assertEqual(e["emi_minor"], e["schedule"][0]["amount_minor"])
+        self.assertEqual(e["last_instalment_minor"], e["schedule"][-1]["amount_minor"])
+        self.assertGreater(e["flat_to_reducing_annual_pct"], 0)
+
+        reducing = self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 1000000, "rate_type": "reducing", "rate": 12,
+            "rate_unit": "year", "freq": "monthly", "count": 12,
+            "start_date": "2026-12-16",
+        })
+        self.assertEqual(reducing.status_code, 200, reducing.text)
+        r = reducing.json()
+        self.assertIsNone(r["flat_to_reducing_annual_pct"])
+        self.assertEqual(r["total_interest_minor"], sum(
+            row["interest_minor"] for row in r["schedule"]))
+        self.assertGreater(r["total_payable_minor"], 1000000)
+        self.assertLess(r["total_interest_minor"], 240000)
+
+        none = self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 500000, "rate_type": "none", "count": 1,
+            "start_date": "2026-12-16",
+        }).json()
+        self.assertEqual(none["total_interest_minor"], 0)
+        self.assertEqual(none["total_payable_minor"], 500000)
+
+        daily = self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 500000, "rate_type": "flat", "rate": 1,
+            "rate_unit": "month", "freq": "daily", "count": 5,
+            "start_date": "2026-12-18", "skip_sundays": True,
+        }).json()
+        self.assertTrue(all(
+            date.fromisoformat(row["due_date"]).weekday() != 6
+            for row in daily["schedule"]
+        ))
+        self.assertEqual(self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 100000, "count": 0}).status_code, 422)
+        self.assertEqual(self.client.post("/api/ghostbook/emi", json={
+            "principal_minor": 100000, "count": 2,
+            "start_date": "not-a-date"}).status_code, 400)
+
+    def test_settings_pin_backup_restore_merge_import_csv_and_wipe(self):
+        settings = self.client.get("/api/ghostbook/settings").json()
+        self.assertEqual(settings["business"], "My Business")
+        self.assertFalse(settings["has_pin"])
+        self.assertEqual(settings["methods"], ["Cash", "UPI", "Bank", "Cheque"])
+        self.assertNotIn("pin_hash", settings)
+        self.assertNotIn("ghostbook25_pin_hash", settings)
+
+        updated = self.client.post("/api/ghostbook/settings", json={
+            "business": "Sharma Kirana", "upi": "sharma@upi",
+            "remind": False, "remindAt": "08:30",
+            "tplLoan": "Hi {name}, loan {amount}",
+            "tplKhata": "Hi {name}, balance {balance}",
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["business"], "Sharma Kirana")
+        self.assertEqual(updated.json()["upi"], "sharma@upi")
+        self.assertFalse(updated.json()["remind"])
+        self.assertEqual(updated.json()["remindAt"], "08:30")
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/settings", json={"remindAt": "25:00"}).status_code, 400)
+
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/pin", json={"pin": "123"}).status_code, 400)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/pin", json={"pin": "abcd"}).status_code, 400)
+        pin_set = self.client.post("/api/ghostbook/pin", json={"pin": "2468"})
+        self.assertEqual(pin_set.status_code, 200, pin_set.text)
+        self.assertTrue(pin_set.json()["has_pin"])
+        self.assertNotIn("2468", json.dumps(pin_set.json()))
+        self.assertNotIn("pin_hash", json.dumps(pin_set.json()))
+        conn = self._db()
+        try:
+            stored_pin = clock.get_setting(conn, "ghostbook25_pin_hash")
+        finally:
+            conn.close()
+        self.assertEqual(stored_pin, hashlib.sha256(b"ghostbook:2468").hexdigest())
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/pin/verify", json={"pin": "0000"}).status_code, 401)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/pin/verify", json={"pin": "2468"}).status_code, 200)
+        removed = self.client.delete("/api/ghostbook/pin")
+        self.assertEqual(removed.status_code, 200)
+        self.assertFalse(removed.json()["has_pin"])
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/pin/verify", json={"pin": "0000"}).status_code, 200)
+        self.client.post("/api/ghostbook/pin", json={"pin": "1357"})
+
+        ravi = self._party(name="Ravi Kumar", phone="98765 43210",
+                           opening_minor=100000, date="2026-12-10")
+        self.client.post(f"/api/ghostbook/parties/{ravi['id']}/entries", json={
+            "kind": "got", "amount_minor": 25000, "note": "part payment",
+            "date": "2026-12-12",
+        })
+        loan = self._loan(ravi["id"], principal_minor=1000000,
+                          loan_date="2026-12-01", start_date="2026-12-16",
+                          count=2)
+        payment = self.client.post(f"/api/ghostbook/loans/{loan['id']}/payments", json={
+            "amount_minor": 100000, "method": "UPI", "date": "2026-12-16",
+        })
+        self.assertEqual(payment.status_code, 200, payment.text)
+        charge = self.client.post(f"/api/ghostbook/loans/{loan['id']}/charges", json={
+            "amount_minor": 1000, "note": "Late fee", "date": "2026-12-16",
+        })
+        self.assertEqual(charge.status_code, 200, charge.text)
+
+        backup_resp = self.client.get("/api/ghostbook/backup")
+        self.assertEqual(backup_resp.status_code, 200)
+        self.assertIn("attachment; filename=\"GhostBook-backup-2026-12-16.json\"",
+                      backup_resp.headers["content-disposition"])
+        backup = backup_resp.json()
+        self.assertEqual(backup["app"], "GhostBook")
+        self.assertEqual(backup["version"], 2)
+        self.assertEqual(backup["data"]["business"], "Sharma Kirana")
+        self.assertIsNone(backup["data"]["pin"])
+        self.assertEqual(len(backup["data"]["parties"]), 1)
+        self.assertEqual(len(backup["data"]["entries"]), 2)
+        self.assertEqual(len(backup["data"]["loans"]), 1)
+        self.assertEqual(len(backup["data"]["loans"][0]["payments"]), 1)
+        self.assertEqual(len(backup["data"]["loans"][0]["charges"]), 1)
+        self.assertEqual(backup["data"]["settings"]["upi"], "sharma@upi")
+        self.assertNotIn(stored_pin, backup_resp.text)
+        self.assertNotIn("ghostbook25_pin_hash", backup_resp.text)
+
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/restore", content=b"").status_code, 400)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/restore", content=b"{bad").status_code, 400)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/restore", json={"app": "Other", "version": 2}).status_code, 400)
+        self.assertEqual(self.client.post(
+            "/api/ghostbook/restore", params={"mode": "bad"},
+            json=backup).status_code, 400)
+
+        extra = self._party(name="Extra Person")
+        restore = dict(backup)
+        restore["data"] = dict(backup["data"], business="Restored Shop")
+        restored = self.client.post("/api/ghostbook/restore",
+                                    params={"mode": "replace"}, json=restore)
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["restore_mode"], "replace")
+        parties = self.client.get("/api/ghostbook/parties").json()
+        self.assertEqual(parties["count"], 1)
+        self.assertEqual(parties["rows"][0]["name"], "Ravi Kumar")
+        self.assertEqual(self.client.get(
+            f"/api/ghostbook/parties/{extra['id']}").status_code, 404)
+        restored_settings = self.client.get("/api/ghostbook/settings").json()
+        self.assertEqual(restored_settings["business"], "Restored Shop")
+        self.assertEqual(restored_settings["upi"], "sharma@upi")
+        self.assertFalse(restored_settings["remind"])
+        self.assertEqual(restored_settings["remindAt"], "08:30")
+        self.assertFalse(restored_settings["has_pin"])  # backup never carries a PIN
+        loans_after = self.client.get("/api/ghostbook/loans").json()
+        self.assertEqual(loans_after["count"], 1)
+        restored_loan = loans_after["rows"][0]
+        self.assertEqual(restored_loan["paid_minor"], 100000)
+        self.assertEqual(restored_loan["charges_minor"], 1000)
+        detail = self.client.get(f"/api/ghostbook/loans/{restored_loan['id']}").json()
+        self.assertEqual(len(detail["payments"]), 1)
+        self.assertEqual(detail["payments"][0]["method"], "UPI")
+        self.assertEqual(len(detail["schedule"]), 2)
+
+        # Merge keeps local-only parties and idempotently ignores existing rows.
+        keep = self._party(name="Merge Keep")
+        same_merge = self.client.post("/api/ghostbook/restore",
+                                      params={"mode": "merge"}, json=backup)
+        self.assertEqual(same_merge.status_code, 200, same_merge.text)
+        parties = self.client.get("/api/ghostbook/parties").json()
+        self.assertEqual(parties["count"], 2)
+        self.assertEqual({p["name"] for p in parties["rows"]},
+                         {"Ravi Kumar", "Merge Keep"})
+
+        merge_payload = {
+            "app": "GhostBook", "version": 2,
+            "exported": "2026-12-16T10:00:00.000Z",
+            "data": {
+                "business": "Ignore On Merge",
+                "parties": [{"id": "pmerge", "name": "New Merge Party",
+                             "phone": "90000 00123", "type": "customer"}],
+                "entries": [{"id": "emerge", "pid": "pmerge", "kind": "gave",
+                             "amount": 40000, "note": "opening",
+                             "date": "2026-12-14"}],
+                "loans": [],
+            },
+        }
+        merged = self.client.post("/api/ghostbook/restore",
+                                  params={"mode": "merge"}, json=merge_payload)
+        self.assertEqual(merged.status_code, 200, merged.text)
+        parties = self.client.get("/api/ghostbook/parties").json()
+        self.assertEqual(parties["count"], 3)
+        self.assertIn("New Merge Party", {p["name"] for p in parties["rows"]})
+        self.assertEqual(parties["summary"]["get_minor"], 115000)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/settings").json()["business"], "Restored Shop")
+
+        lenddesk = {"loans": [
+            {"id": "ld1", "name": "Meena Devi", "phone": "90000 11122",
+             "principal": 10000, "rate": 2, "months": 2,
+             "firstDue": "2026-12-16", "notes": "old book",
+             "payments": [{"amount": 5200, "date": "2026-12-16",
+                           "method": "Not specified"}]},
+            {"id": "ld2", "name": "Ravi Alias", "phone": "09876543210",
+             "principal": 5000, "rate": 0, "months": 1,
+             "firstDue": "2026-12-16"},
+            {"id": "ldbad", "name": "Bad Loan", "phone": "90000009999",
+             "principal": 5000, "rate": 2, "months": "abc",
+             "firstDue": "2026-12-16"},
+        ]}
+        imported = self.client.post("/api/ghostbook/restore", json=lenddesk)
+        self.assertEqual(imported.status_code, 200, imported.text)
+        ibody = imported.json()
+        self.assertEqual(ibody["source"], "lenddesk")
+        self.assertEqual(ibody["added"], 2)
+        self.assertEqual(ibody["skipped"], 1)
+        self.assertEqual(len(ibody["loan_ids"]), 2)
+        parties = self.client.get("/api/ghostbook/parties").json()
+        self.assertEqual(parties["count"], 4)  # Meena added, Ravi reused
+        meena = self.client.get("/api/ghostbook/loans",
+                                params={"q": "Meena"}).json()["rows"][0]
+        self.assertEqual(meena["principal_minor"], 1000000)
+        self.assertEqual(meena["rate_type"], "flat")
+        self.assertEqual(meena["rate"], 2)
+        self.assertEqual(meena["rate_unit"], "month")
+        self.assertEqual(meena["count"], 2)
+        self.assertEqual(meena["loan_date"], "2026-11-16")
+        self.assertEqual(meena["first_due_date"], "2026-12-16")
+        self.assertEqual(meena["paid_minor"], 520000)
+        self.assertEqual(meena["outstanding_minor"], 520000)
+        meena_detail = self.client.get(
+            f"/api/ghostbook/loans/{meena['id']}").json()
+        self.assertEqual(len(meena_detail["payments"]), 1)
+        self.assertEqual(meena_detail["payments"][0]["method"], "Cash")
+        self.assertEqual(meena_detail["payments"][0]["date"], "2026-12-16")
+        self.assertEqual(meena_detail["payments"][0]["amount_minor"], 520000)
+        conn = self._db()
+        try:
+            meta = json.loads(conn.execute(
+                "SELECT gb_meta_json FROM loans WHERE id = ?", (meena["id"],)
+            ).fetchone()["gb_meta_json"])
+            self.assertEqual(meta["srcId"], "ld1")
+        finally:
+            conn.close()
+        ravi_detail = self.client.get(
+            f"/api/ghostbook/parties/{ravi['id']}").json()
+        # Restored loan plus the LendDesk loan attached by phone number.
+        self.assertEqual(len(ravi_detail["loans"]), 2)
+        again_ld = self.client.post("/api/ghostbook/restore", json=lenddesk)
+        self.assertEqual(again_ld.status_code, 200, again_ld.text)
+        self.assertEqual(again_ld.json()["added"], 0)
+        self.assertEqual(again_ld.json()["skipped"], 3)
+        self.assertEqual(again_ld.json()["loan_ids"], [])
+
+        loans_csv = self.client.get("/api/ghostbook/export.csv",
+                                    params={"kind": "loans"})
+        self.assertEqual(loans_csv.status_code, 200)
+        self.assertIn("text/csv", loans_csv.headers["content-type"])
+        self.assertIn("GhostBook-loans-2026-12-16.csv",
+                      loans_csv.headers["content-disposition"])
+        self.assertTrue(loans_csv.text.lstrip("\ufeff").startswith('"Borrower","Phone"'))
+        self.assertIn("Ravi Kumar", loans_csv.text)
+        self.assertIn("Meena Devi", loans_csv.text)
+        payments_csv = self.client.get("/api/ghostbook/export.csv",
+                                       params={"kind": "payments"}).text
+        self.assertTrue(payments_csv.lstrip("\ufeff").startswith('"Date","Borrower"'))
+        self.assertIn("UPI", payments_csv)
+        khata_csv = self.client.get("/api/ghostbook/export.csv",
+                                    params={"kind": "khata"}).text
+        self.assertTrue(khata_csv.lstrip("\ufeff").startswith('"Date","Name"'))
+        self.assertIn("New Merge Party", khata_csv)
+        self.assertEqual(self.client.get(
+            "/api/ghostbook/export.csv", params={"kind": "bad"}).status_code, 400)
+
+        wiped = self.client.post("/api/ghostbook/wipe")
+        self.assertEqual(wiped.status_code, 200, wiped.text)
+        self.assertTrue(wiped.json()["deleted"])
+        self.assertGreater(wiped.json()["counts"]["customers"], 0)
+        empty = self.client.get("/api/ghostbook/dashboard").json()
+        self.assertTrue(empty["first_run"])
+        self.assertEqual(empty["active_loans"], 0)
+        self.assertEqual(self.client.get("/api/ghostbook/parties").json()["count"], 0)
+        self.assertEqual(self.client.get("/api/ghostbook/loans",
+                                         params={"filter": "all"}).json()["count"], 0)
+        kept = self.client.get("/api/ghostbook/settings").json()
+        self.assertEqual(kept["business"], "Restored Shop")
+        self.assertEqual(kept["upi"], "sharma@upi")
 
 
 if __name__ == "__main__":

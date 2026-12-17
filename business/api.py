@@ -24,12 +24,12 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import (agent_runtime, clock, db, events, importer, inspector, mobile, notify,
-               proposals, service, worker)
+from . import (agent_runtime, clock, db, events, ghostbook, importer, inspector,
+               mobile, notify, proposals, service, worker)
 from .money import from_minor, to_minor
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -63,6 +63,112 @@ class AdvanceIn(BaseModel):
 class AgentRunIn(BaseModel):
     task: str = Field(min_length=1, max_length=2000)
     mode: Literal["scripted", "live"] = "scripted"
+
+
+
+
+class GBPartyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    phone: str | None = Field(default=None, max_length=40)
+    address: str | None = Field(default=None, max_length=240)
+    type: Literal["customer", "supplier"] = "customer"
+    opening_minor: int = Field(default=0, ge=0)
+    opening_kind: Literal["gave", "got"] = "gave"
+    date: str | None = None
+
+
+class GBPartyUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    phone: str | None = Field(default=None, max_length=40)
+    address: str | None = Field(default=None, max_length=240)
+    type: Literal["customer", "supplier"] | None = None
+
+
+class GBEntryIn(BaseModel):
+    kind: Literal["gave", "got"]
+    amount_minor: int = Field(gt=0)
+    note: str | None = Field(default=None, max_length=240)
+    date: str | None = None
+
+
+class GBEntryUpdateIn(BaseModel):
+    kind: Literal["gave", "got"] | None = None
+    amount_minor: int | None = Field(default=None, gt=0)
+    note: str | None = Field(default=None, max_length=240)
+    date: str | None = None
+
+
+class GBLoanIn(BaseModel):
+    customer_id: int = Field(ge=1)
+    principal_minor: int = Field(gt=0)
+    rate_type: Literal["flat", "reducing", "none"] = "flat"
+    rate: float = Field(default=0, ge=0)
+    rate_unit: Literal["month", "year"] = "month"
+    freq: Literal["monthly", "weekly", "daily"] = "monthly"
+    count: int = Field(ge=1, le=2000)
+    loan_date: str | None = None
+    start_date: str | None = None
+    skip_sundays: bool = False
+    fee_minor: int = Field(default=0, ge=0)
+    late_fee_minor: int = Field(default=0, ge=0)
+    guarantor: dict | None = None
+    guarantor_name: str | None = Field(default=None, max_length=120)
+    guarantor_phone: str | None = Field(default=None, max_length=40)
+    collateral: str | None = Field(default=None, max_length=240)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class GBLoanUpdateIn(BaseModel):
+    late_fee_minor: int | None = Field(default=None, ge=0)
+    guarantor: dict | None = None
+    guarantor_name: str | None = Field(default=None, max_length=120)
+    guarantor_phone: str | None = Field(default=None, max_length=40)
+    collateral: str | None = Field(default=None, max_length=240)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class GBPaymentIn(BaseModel):
+    amount_minor: int = Field(gt=0)
+    method: str = Field(default="Cash", min_length=1, max_length=32)
+    date: str | None = None
+    note: str | None = Field(default=None, max_length=240)
+
+
+class GBChargeIn(BaseModel):
+    amount_minor: int = Field(gt=0)
+    note: str | None = Field(default=None, max_length=240)
+    date: str | None = None
+
+
+class GBSettleIn(BaseModel):
+    amount_minor: int | None = Field(default=None, ge=0)
+    method: str = Field(default="Cash", min_length=1, max_length=32)
+    date: str | None = None
+    note: str | None = Field(default=None, max_length=240)
+
+
+class GBCalcIn(BaseModel):
+    principal_minor: int = Field(gt=0)
+    rate_type: Literal["flat", "reducing", "none"] = "flat"
+    rate: float = Field(default=0, ge=0)
+    rate_unit: Literal["month", "year"] = "month"
+    freq: Literal["monthly", "weekly", "daily"] = "monthly"
+    count: int = Field(ge=1, le=2000)
+    start_date: str | None = None
+    skip_sundays: bool = False
+
+
+class GBSettingsIn(BaseModel):
+    business: str | None = Field(default=None, max_length=120)
+    upi: str | None = Field(default=None, max_length=120)
+    remind: bool | None = None
+    remindAt: str | None = Field(default=None, max_length=5)
+    tplLoan: str | None = Field(default=None, max_length=2000)
+    tplKhata: str | None = Field(default=None, max_length=2000)
+
+
+class GBPinIn(BaseModel):
+    pin: str | None = Field(default=None, max_length=16)
 
 
 class DevicePaymentIn(BaseModel):
@@ -230,6 +336,12 @@ def create_app(db_path: str | None = None, demo: bool = False,
         """LedgerBook (Khata) — the phone-first customer app and its login."""
         return FileResponse(WEB_DIR / "ghostbook.html")
 
+    @app.get("/ghostbook", include_in_schema=False)
+    @app.get("/owner", include_in_schema=False)
+    async def ghostbook_owner_app():
+        """GhostBook 2.5 — the mobile-first business-owner app."""
+        return FileResponse(WEB_DIR / "ghostbook25.html")
+
     @app.get("/device/{token}", include_in_schema=False)
     async def device_page(token: str):
         return FileResponse(WEB_DIR / "device.html")
@@ -263,6 +375,7 @@ def create_app(db_path: str | None = None, demo: bool = False,
                 "db_backend": db.db_backend(),
                 "mobile_login": True, "mobile_signup": "/api/mobile/signup",
                 "ghostbook_import": "/api/import/ghostbook",
+                "ghostbook_owner_app": "/ghostbook", "ghostbook_api": "/api/ghostbook",
                 "demo_login": getattr(app.state, "demo_login", None),
                 "timezone": schedule["timezone"],
                 "auto_schedule": schedule["auto_schedule"],
@@ -699,6 +812,328 @@ def create_app(db_path: str | None = None, demo: bool = False,
             return result
         finally:
             conn.close()
+
+
+    # ── GhostBook 2.5 owner app ────────────────────────────────────────────
+    def _gb_run(fn):
+        try:
+            return fn()
+        except ghostbook.NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ghostbook.GhostBookError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ghostbook/dashboard")
+    def gb_dashboard():
+        conn = db.connect(db_path)
+        try:
+            return ghostbook.dashboard(conn)
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/collections")
+    def gb_collections(days: int = Query(default=7, ge=1, le=90)):
+        conn = db.connect(db_path)
+        try:
+            return ghostbook.collections(conn, days=days)
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/report")
+    def gb_report(range: str = Query(default="month"),
+                  type: str = Query(default="all"),
+                  date_from: str | None = None, date_to: str | None = None):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.report(
+                conn, range_key=range, party_type=type,
+                date_from=date_from, date_to=date_to,
+            ))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/emi")
+    def gb_emi(payload: GBCalcIn):
+        return _gb_run(lambda: ghostbook.calculate_emi(payload.model_dump()))
+
+    @app.get("/api/ghostbook/settings")
+    def gb_settings_get():
+        conn = db.connect(db_path)
+        try:
+            return ghostbook.get_settings(conn)
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/settings")
+    def gb_settings_set(payload: GBSettingsIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.update_settings(
+                conn, payload.model_dump(exclude_none=True)))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/pin")
+    def gb_pin_set(payload: GBPinIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.set_pin(conn, payload.pin))
+        finally:
+            conn.close()
+
+    @app.delete("/api/ghostbook/pin")
+    def gb_pin_remove():
+        conn = db.connect(db_path)
+        try:
+            return ghostbook.set_pin(conn, None)
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/pin/verify")
+    def gb_pin_verify(payload: GBPinIn):
+        conn = db.connect(db_path)
+        try:
+            ok = ghostbook.verify_pin(conn, payload.pin or "")
+            if not ok:
+                raise HTTPException(status_code=401, detail="incorrect PIN")
+            return {"ok": True}
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/parties")
+    def gb_parties(type: str | None = None, q: str | None = None):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.list_parties(conn, party_type=type, q=q))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/parties", status_code=201)
+    def gb_party_create(payload: GBPartyIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.create_party(
+                conn, payload.model_dump(exclude_none=True)))
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/parties/{party_id}")
+    def gb_party_detail(party_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.get_party(conn, party_id))
+        finally:
+            conn.close()
+
+    @app.patch("/api/ghostbook/parties/{party_id}")
+    def gb_party_update(party_id: int, payload: GBPartyUpdateIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.update_party(
+                conn, party_id, payload.model_dump(exclude_unset=True)))
+        finally:
+            conn.close()
+
+    @app.delete("/api/ghostbook/parties/{party_id}")
+    def gb_party_delete(party_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.delete_party(conn, party_id))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/parties/{party_id}/entries", status_code=201)
+    def gb_entry_create(party_id: int, payload: GBEntryIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.create_entry(
+                conn, party_id, payload.model_dump(exclude_none=True)))
+        finally:
+            conn.close()
+
+    @app.patch("/api/ghostbook/entries/{entry_id}")
+    def gb_entry_update(entry_id: int, payload: GBEntryUpdateIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.update_entry(
+                conn, entry_id, payload.model_dump(exclude_unset=True)))
+        finally:
+            conn.close()
+
+    @app.delete("/api/ghostbook/entries/{entry_id}")
+    def gb_entry_delete(entry_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.delete_entry(conn, entry_id))
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/loans")
+    def gb_loans(filter: str = Query(default="active"), q: str | None = None,
+                 customer_id: int | None = None):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.list_loans(
+                conn, filter_key=filter, q=q, customer_id=customer_id))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/loans", status_code=201)
+    def gb_loan_create(payload: GBLoanIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.create_loan(
+                conn, payload.model_dump(exclude_none=True)))
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/loans/{loan_id}")
+    def gb_loan_detail(loan_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.get_loan(conn, loan_id))
+        finally:
+            conn.close()
+
+    @app.patch("/api/ghostbook/loans/{loan_id}")
+    def gb_loan_update(loan_id: int, payload: GBLoanUpdateIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.update_loan(
+                conn, loan_id, payload.model_dump(exclude_unset=True)))
+        finally:
+            conn.close()
+
+    @app.delete("/api/ghostbook/loans/{loan_id}")
+    def gb_loan_delete(loan_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.delete_loan(conn, loan_id))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/loans/{loan_id}/payments")
+    def gb_loan_payment(loan_id: int, payload: GBPaymentIn,
+                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+        trace_id = _trace()
+        conn = db.connect(db_path)
+        try:
+            result = _gb_run(lambda: ghostbook.record_payment(
+                conn, loan_id, payload.model_dump(exclude_none=True),
+                idempotency_key=idempotency_key, trace_id=trace_id,
+            ))
+        finally:
+            conn.close()
+        result["trace_id"] = trace_id
+        return result
+
+    @app.delete("/api/ghostbook/payments/{payment_id}")
+    def gb_payment_delete(payment_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.delete_payment(conn, payment_id))
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/payments/{payment_id}/receipt")
+    def gb_payment_receipt(payment_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.receipt_message(conn, payment_id))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/loans/{loan_id}/charges")
+    def gb_charge_add(loan_id: int, payload: GBChargeIn):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.add_charge(
+                conn, loan_id, payload.model_dump(exclude_none=True)))
+        finally:
+            conn.close()
+
+    @app.delete("/api/ghostbook/charges/{charge_id}")
+    def gb_charge_delete(charge_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.delete_charge(conn, charge_id))
+        finally:
+            conn.close()
+
+    @app.post("/api/ghostbook/loans/{loan_id}/settle")
+    def gb_loan_settle(loan_id: int, payload: GBSettleIn):
+        trace_id = _trace()
+        conn = db.connect(db_path)
+        try:
+            result = _gb_run(lambda: ghostbook.settle_loan(
+                conn, loan_id, payload.model_dump(exclude_none=True), trace_id=trace_id))
+        finally:
+            conn.close()
+        result["trace_id"] = trace_id
+        return result
+
+    @app.post("/api/ghostbook/loans/{loan_id}/reopen")
+    def gb_loan_reopen(loan_id: int):
+        conn = db.connect(db_path)
+        try:
+            return _gb_run(lambda: ghostbook.reopen_loan(conn, loan_id))
+        finally:
+            conn.close()
+
+    @app.get("/api/ghostbook/backup")
+    def gb_backup():
+        conn = db.connect(db_path)
+        try:
+            payload = ghostbook.backup_payload(conn)
+            today = clock.today(conn).isoformat()
+        finally:
+            conn.close()
+        headers = {"Content-Disposition": f'attachment; filename="GhostBook-backup-{today}.json"'}
+        return JSONResponse(content=payload, headers=headers)
+
+    @app.post("/api/ghostbook/restore")
+    async def gb_restore(request: Request,
+                         mode: str = Query(default="replace"),
+                         filename: str | None = Query(default=None, max_length=240)):
+        trace_id = _trace()
+        raw = await request.body()
+        if not raw:
+            return _error(400, "empty request body: send a backup JSON", trace_id=trace_id)
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError):
+            return _error(400, "backup is not valid JSON", trace_id=trace_id)
+        conn = db.connect(db_path)
+        try:
+            result = _gb_run(lambda: ghostbook.restore_backup(
+                conn, payload, mode=mode, filename=filename, trace_id=trace_id))
+        finally:
+            conn.close()
+        result["trace_id"] = trace_id
+        return result
+
+    @app.post("/api/ghostbook/wipe")
+    def gb_wipe():
+        trace_id = _trace()
+        conn = db.connect(db_path)
+        try:
+            result = ghostbook.wipe_all(conn, trace_id=trace_id)
+        finally:
+            conn.close()
+        result["trace_id"] = trace_id
+        return result
+
+    @app.get("/api/ghostbook/export.csv")
+    def gb_export_csv(kind: str = Query(default="loans")):
+        conn = db.connect(db_path)
+        try:
+            filename, text = _gb_run(lambda: ghostbook.export_csv(conn, kind))
+        finally:
+            conn.close()
+        return Response(
+            content=text.encode("utf-8"), media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ── schema / table explorer ────────────────────────────────────────────
     @app.get("/api/inspector/schema")

@@ -5,7 +5,8 @@
 <h1 align="center">LedgerBook</h1>
 
 <p align="center">
-  A money ledger with a reminder outbox, a proposal-only agent, and a customer-facing Khata app.
+  A money ledger with a reminder outbox, a proposal-only agent, and two mobile apps:
+  GhostBook 2.5 for business owners and LedgerBook (Khata) for customers.
 </p>
 
 <p align="center">
@@ -34,19 +35,31 @@ Try it live: **https://ledgerbook-demo.onrender.com/**
 | Surface | URL | Demo login |
 |---|---|---|
 | LedgerBook (Business) control room | `/` | no login (demo) |
+| GhostBook 2.5 business-owner app | `/ghostbook` (alias `/owner`) | app PIN only if set in Settings |
 | LedgerBook (Khata) mobile app | `/mobile` | phone `9000000001`, PIN `1234` |
 
 > The Render free service sleeps after inactivity (first load may take ~1 min) and uses
 > an ephemeral SQLite file. The synthetic demo book and demo login are recreated on each
 > restart/redeploy. **Demo only** — do not put real customer data or backups on this instance.
 
+The Android wrapper (`capacitor.config.json`, `android/`) is a thin Capacitor WebView that
+opens the hosted GhostBook 2.5 owner app. Rebuild it with `./gradlew assembleDebug` in
+`android/` after changing the hosted URL.
+
 ## What is LedgerBook?
 
-Two connected apps over one SQLite book:
+Three connected surfaces over one SQLite book:
 
 - **LedgerBook (Business)** — control room for loans, collections, recovering amount,
   automated reminder inbox (with WhatsApp click-to-chat handoff), book inspector,
   simulated devices, and an agent that only proposes actions for human approval.
+- **GhostBook 2.5** — mobile-first business-owner app rebuilt from the GhostBook-v2 owner
+  workflow on the server ledger: Home dashboard, Khata customers/suppliers and party
+  accounts, loans with live EMI preview and schedules, collect payment, late fees,
+  settle/waive/reopen, collections, reports, EMI calculator, reminder templates, UPI ID,
+  4-digit app-lock PIN, backup/restore, LendDesk import, CSV export, and wipe. WhatsApp,
+  SMS and call buttons stay **click-to-chat handoffs** (`wa.me` prefilled message; the
+  owner presses Send) — there is no WhatsApp API/inbox automation.
 - **LedgerBook (Khata)** — phone-first customer app with phone + PIN login/signup,
   a dashboard centred on **amount transferred** under a green verified tick, khata
   entries, loans, and GhostBook v2 backup import.
@@ -54,6 +67,9 @@ Two connected apps over one SQLite book:
 ### Highlights
 
 - **Exact money** — integer minor units (paise); `Decimal` only at input/output boundaries.
+- **Server-side owner ledger** — GhostBook 2.5 stores parties, khata entries, loans,
+  schedules, payments, charges and settings in SQLite; balances, overdue state and messages
+  are derived by `business/ghostbook.py` and `business/schedule.py`, not browser localStorage.
 - **Derived installment state** — balance and state come from allocations + business date;
   no mutable status column to drift.
 - **Safe payments** — FIFO allocation, partial payments, explicit unapplied credit, and
@@ -77,6 +93,7 @@ python3 -m venv .venv
 Open:
 
 - Business control room: **http://127.0.0.1:8100/**
+- GhostBook 2.5 owner app: **http://127.0.0.1:8100/ghostbook**
 - Khata mobile app: **http://127.0.0.1:8100/mobile**
 - Demo login: phone `9000000001`, PIN `1234`
 
@@ -96,6 +113,8 @@ Browser / PWA / simulated phone
                 ▼
         business/api.py  (FastAPI)
           ├─ service.py      ledger rules, FIFO payments, derived balances
+          ├─ ghostbook.py    GhostBook 2.5 owner domain: khata, loans, settle, reports, backup
+          ├─ schedule.py     GhostBook-compatible EMI/instalment schedule engine
           ├─ notify.py       reminder scans → notifications + deliveries
           ├─ proposals.py    agent proposals gated by approval
           ├─ mobile.py       Khata auth, sessions, dashboard
@@ -116,7 +135,7 @@ This repo includes `render.yaml` and a root `Dockerfile` for a Render Docker web
 
 1. In Render: **New → Blueprint** and select this repo.
 2. Render injects `PORT`; the app seeds a synthetic book and demo login automatically.
-3. Open `https://<your-service>.onrender.com/` and `/mobile`.
+3. Open `https://<your-service>.onrender.com/`, `/ghostbook`, and `/mobile`.
 
 Environment variables are documented in [`.env.example`](.env.example). More free hosting
 options (tunnel, Hugging Face Spaces, LAN): [`docs/hosting-free.md`](docs/hosting-free.md).
@@ -129,10 +148,11 @@ storage with backups, operator auth, and a persistent worker.
 
 | Path | What |
 |---|---|
-| `business/` | FastAPI app, ledger service, outbox worker, importer, CLI, Khata auth/dashboard, web UI |
+| `business/` | FastAPI app, ledger service, GhostBook 2.5 owner domain, outbox worker, importer, CLI, Khata auth/dashboard, web UI |
 | `business/hosted.py` | Hosted demo entry point (`python -m business.hosted`) |
-| `business/web/` | Control room, Khata mobile app, simulated device pages, logo/icons |
+| `business/web/` | Control room, GhostBook 2.5 owner app (`ghostbook25.*`), Khata mobile app, simulated device pages, logo/icons |
 | `core/`, `tools/`, `ui/` | Vendored `GenericAgentLoop` used by the proposal agent |
+| `APP_DESIGN.md` | GhostBook 2.0 screen/feature inventory and GhostBook 2.5 implementation notes |
 | `docs/business-ledger.md` | Full design: schema, money rules, APIs, safety rules |
 | `docs/hosting-free.md` | Free hosting options and trade-offs |
 | `docs/media/` | Demo screen recording (MP4 + GIF preview) |

@@ -88,6 +88,7 @@ def main() -> None:
     host = os.environ.get("LEDGER_HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "8100"))
     print(f"LedgerBook (Business) → http://{host}:{port}/", flush=True)
+    print(f"GhostBook 2.5 owner app → http://{host}:{port}/ghostbook", flush=True)
     print(f"LedgerBook (Khata) app → http://{host}:{port}/mobile", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=True)
 

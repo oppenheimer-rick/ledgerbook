@@ -32,7 +32,7 @@ DATA_DIR = REPO_ROOT / "data"
 DEFAULT_DB = DATA_DIR / "ledger.sqlite3"
 DEFAULT_LEGACY_OUTBOX = DATA_DIR / "notification_outbox.jsonl"
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS loans (
     fee_minor       INTEGER NOT NULL DEFAULT 0,
     late_fee_minor  INTEGER NOT NULL DEFAULT 0,
     waived_minor    INTEGER NOT NULL DEFAULT 0,
+    closed_on       TEXT,
     exported_at     TEXT,
     received_at     TEXT,
     imported_at     TEXT,
@@ -91,11 +92,13 @@ CREATE TABLE IF NOT EXISTS installments (
     loan_id       INTEGER NOT NULL REFERENCES loans(id),
     seq           INTEGER NOT NULL,
     due_date      TEXT NOT NULL,
-    amount_minor  INTEGER NOT NULL CHECK (amount_minor > 0),
-    currency      TEXT NOT NULL DEFAULT 'INR',
-    source        TEXT NOT NULL DEFAULT 'local',
-    source_id     TEXT,
-    exported_at   TEXT,
+    amount_minor    INTEGER NOT NULL CHECK (amount_minor > 0),
+    principal_minor INTEGER NOT NULL DEFAULT 0,
+    interest_minor  INTEGER NOT NULL DEFAULT 0,
+    currency        TEXT NOT NULL DEFAULT 'INR',
+    source          TEXT NOT NULL DEFAULT 'local',
+    source_id       TEXT,
+    exported_at     TEXT,
     received_at   TEXT,
     imported_at   TEXT,
     data_updated_at TEXT,
@@ -109,6 +112,7 @@ CREATE TABLE IF NOT EXISTS payments (
     currency        TEXT NOT NULL DEFAULT 'INR',
     method          TEXT NOT NULL DEFAULT 'upi',
     paid_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    paid_on         TEXT,
     idempotency_key TEXT UNIQUE,
     source          TEXT NOT NULL DEFAULT 'manual',
     source_id       TEXT,
@@ -402,6 +406,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     if "meta" in tables and "schema_migrations" in tables:
         _migrate_to_v3(conn)
         _migrate_to_v4(conn)
+        _migrate_to_v5(conn)
         return
     if "customers" in tables:  # version 1 database: preserve and migrate
         _migrate_v1(conn)
@@ -418,6 +423,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)",
         (4, "ghostbook_import_provenance_khata_mobile"),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)",
+        (5, "ghostbook25_owner_schedule_dates"),
     )
     conn.commit()
 
@@ -640,6 +649,30 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """Add owner GhostBook 2.5 schedule/date fields in place."""
+    current = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+    ).fetchone()["v"]
+    for table, column, definition in (
+        ("loans", "closed_on", "TEXT"),
+        ("installments", "principal_minor", "INTEGER NOT NULL DEFAULT 0"),
+        ("installments", "interest_minor", "INTEGER NOT NULL DEFAULT 0"),
+        ("payments", "paid_on", "TEXT"),
+    ):
+        _add_column(conn, table, column, definition)
+    if int(current) < 5:
+        conn.execute(
+            "UPDATE payments SET paid_on = substr(paid_at, 1, 10)"
+            " WHERE paid_on IS NULL OR paid_on = ''"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (5, ?)",
+            ("ghostbook25_owner_schedule_dates",),
+        )
+    conn.commit()
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     """Migrate the original prototype schema in place.
 
@@ -781,6 +814,10 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (4, ?)",
             ("ghostbook_import_provenance_khata_mobile",),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (5, ?)",
+            ("ghostbook25_owner_schedule_dates",),
         )
         conn.commit()
     except Exception:

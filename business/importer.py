@@ -35,12 +35,12 @@ import hashlib
 import json
 import math
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 from . import clock, events, mobile, service
-from .db import add_months
 from .money import from_minor, pct_to_bps
 from .phone import normalize_phone
+from .schedule import compute_schedule
 
 SOURCE = "ghostbook"
 
@@ -162,126 +162,6 @@ def _parse_money(value, *, allow_zero: bool = False) -> int | None:
     if number < 0 or (number == 0 and not allow_zero):
         return None
     return number
-
-
-# ── GhostBook loan schedule (ported from its JS rule engine) ───────────────
-def _period_rate(loan: dict) -> float:
-    rate_type = str(loan.get("rateType") or "flat").lower()
-    if rate_type == "none":
-        return 0.0
-    try:
-        rate = float(loan.get("rate") or 0)
-    except (TypeError, ValueError):
-        rate = 0.0
-    r = rate / 100.0
-    if str(loan.get("rateUnit") or "month").lower() == "year":
-        r /= 12.0
-    freq = str(loan.get("freq") or "monthly").lower()
-    if freq == "weekly":
-        r = r * 12.0 / 52.0
-    elif freq == "daily":
-        r = r * 12.0 / 365.0
-    return r
-
-
-def _dow(day: date) -> int:
-    return (day.weekday() + 1) % 7  # Python Monday=0; JS Sunday=0
-
-
-def _due_dates(loan: dict) -> list[date]:
-    start = date.fromisoformat(str(loan.get("start"))[:10])
-    count = int(loan.get("count") or 0)
-    freq = str(loan.get("freq") or "monthly").lower()
-    skip_sun = bool(loan.get("skipSun"))
-    out: list[date] = []
-    cur = start
-    if freq == "daily" and skip_sun and _dow(cur) == 0:
-        cur = cur + timedelta(days=1)
-    for k in range(count):
-        if freq == "monthly":
-            out.append(add_months(start, k))
-        elif freq == "weekly":
-            out.append(start + timedelta(days=7 * k))
-        else:
-            if k > 0:
-                cur = cur + timedelta(days=1)
-                if skip_sun and _dow(cur) == 0:
-                    cur = cur + timedelta(days=1)
-            out.append(cur)
-    return out
-
-
-def compute_schedule(loan: dict) -> list[dict]:
-    """Derive the ledger instalment rows from a GhostBook loan's terms.
-
-    Matches GhostBook's own ``computeSchedule``: rules are rounded the same way
-    and the final row absorbs any rounding remainder so the total equals the
-    payable amount.  All output amounts are integer paise.
-    """
-    principal = _parse_money(loan.get("principal"))
-    try:
-        count = int(loan.get("count") or 0)
-    except (TypeError, ValueError):
-        count = 0
-    if not principal or count < 1 or count > 5000:
-        raise ValueError("invalid GhostBook loan terms")
-    start = parse_date(loan.get("start"))
-    if not start:
-        raise ValueError("invalid GhostBook loan start date")
-    clean_loan = dict(loan)
-    clean_loan["start"] = start
-    clean_loan["count"] = count
-    n = max(1, count)
-    rate_type = str(loan.get("rateType") or "flat").lower()
-    r = _period_rate(clean_loan)
-    dates = _due_dates(clean_loan)
-    rows: list[dict] = []
-    if rate_type == "reducing" and r > 0:
-        f = (1.0 + r) ** n
-        emi = max(100, _js_round(principal * r * f / (f - 1.0) / 100.0) * 100)
-        bal = principal
-        for k in range(n):
-            interest = _js_round(bal * r)
-            if k == n - 1:
-                pr = bal
-            else:
-                pr = min(bal, max(0, emi - interest))
-            bal -= pr
-            amount = pr + interest
-            rows.append({
-                "seq": k + 1, "due_date": dates[k].isoformat(),
-                "principal_minor": int(pr), "interest_minor": int(interest),
-                "amount_minor": int(amount),
-            })
-    else:
-        interest_total = (
-            _js_round(principal * r * n) if rate_type == "flat" and r > 0 else 0
-        )
-        total = principal + interest_total
-        each = _js_round(total / n / 100.0) * 100
-        if each * (n - 1) > total or each <= 0:
-            each = total // n
-        each_interest = _js_round(interest_total / n)
-        acc_total = 0
-        acc_interest = 0
-        for k in range(n):
-            if k == n - 1:
-                amount = total - acc_total
-                interest = interest_total - acc_interest
-            else:
-                amount = min(each, total - acc_total)
-                interest = each_interest
-            amount = max(0, int(amount))
-            interest = max(0, min(int(interest), amount))
-            acc_total += amount
-            acc_interest += interest
-            rows.append({
-                "seq": k + 1, "due_date": dates[k].isoformat(),
-                "principal_minor": amount - interest,
-                "interest_minor": interest,
-                "amount_minor": amount,
-            })
-    return rows
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -423,6 +303,7 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
     loan_date = parse_date(loan.get("date")) or parse_date(loan.get("start")) or provenance["imported_at"][:10]
     status_raw = str(loan.get("status") or "active").strip().lower()
     status = "closed" if status_raw in {"closed", "settled"} else "active"
+    closed_on = parse_date(loan.get("closedOn"))
     fee_minor = _parse_money(loan.get("fee"), allow_zero=True) or 0
     late_fee_minor = _parse_money(loan.get("lateFee"), allow_zero=True) or 0
     waived_minor = _parse_money(loan.get("waived"), allow_zero=True) or 0
@@ -436,6 +317,8 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
     stamps = [s for s in created_candidates if s]
     created_iso = parse_epoch_ms(loan.get("created")) or provenance["imported_at"]
     data_updated_at = max(stamps) if stamps else created_iso
+    if status == "closed" and not closed_on:
+        closed_on = data_updated_at[:10]
     meta_json = _loan_meta_json(loan)
 
     existing = conn.execute(
@@ -447,11 +330,11 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
             "UPDATE loans SET customer_id = ?, product = ?, principal_minor = ?,"
             " annual_rate_bps = ?, term_months = ?, start_date = ?, status = ?,"
             " source = ?, source_id = ?, gb_meta_json = ?, fee_minor = ?,"
-            " late_fee_minor = ?, waived_minor = ?, exported_at = ?, received_at = ?,"
-            " imported_at = ?, data_updated_at = ? WHERE id = ?",
+            " late_fee_minor = ?, waived_minor = ?, closed_on = ?, exported_at = ?,"
+            " received_at = ?, imported_at = ?, data_updated_at = ? WHERE id = ?",
             (customer_id, "ghostbook", principal_minor, annual_bps, count, loan_date,
              status, SOURCE, sid, meta_json, fee_minor, late_fee_minor, waived_minor,
-             provenance["exported_at"], provenance["received_at"],
+             closed_on, provenance["exported_at"], provenance["received_at"],
              provenance["imported_at"], data_updated_at, loan_id),
         )
         stats["updated"]["loans"] += 1
@@ -460,12 +343,12 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
         cur = conn.execute(
             "INSERT INTO loans (customer_id, product, principal_minor, annual_rate_bps,"
             " term_months, start_date, currency, status, source, source_id, gb_meta_json,"
-            " fee_minor, late_fee_minor, waived_minor, exported_at, received_at,"
+            " fee_minor, late_fee_minor, waived_minor, closed_on, exported_at, received_at,"
             " imported_at, data_updated_at, created_at)"
-            " VALUES (?, 'ghostbook', ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " VALUES (?, 'ghostbook', ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (customer_id, principal_minor, annual_bps, count, loan_date, status,
              SOURCE, sid, meta_json, fee_minor, late_fee_minor, waived_minor,
-             provenance["exported_at"], provenance["received_at"],
+             closed_on, provenance["exported_at"], provenance["received_at"],
              provenance["imported_at"], data_updated_at, created_iso),
         )
         loan_id = int(cur.lastrowid)
@@ -483,20 +366,23 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
         inst_sid = f"{sid}:inst:{seq}"
         if seq in existing_inst:
             conn.execute(
-                "UPDATE installments SET due_date = ?, amount_minor = ?, source = ?,"
-                " source_id = ?, exported_at = ?, received_at = ?, imported_at = ?,"
-                " data_updated_at = ? WHERE id = ?",
-                (row["due_date"], row["amount_minor"], SOURCE, inst_sid,
+                "UPDATE installments SET due_date = ?, amount_minor = ?, principal_minor = ?,"
+                " interest_minor = ?, source = ?, source_id = ?, exported_at = ?,"
+                " received_at = ?, imported_at = ?, data_updated_at = ? WHERE id = ?",
+                (row["due_date"], row["amount_minor"], row.get("principal_minor", 0),
+                 row.get("interest_minor", 0), SOURCE, inst_sid,
                  provenance["exported_at"], provenance["received_at"],
                  provenance["imported_at"], data_updated_at, existing_inst[seq]),
             )
             stats["updated"]["installments"] += 1
         else:
             conn.execute(
-                "INSERT INTO installments (loan_id, seq, due_date, amount_minor, currency,"
-                " source, source_id, exported_at, received_at, imported_at, data_updated_at)"
-                " VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?)",
-                (loan_id, seq, row["due_date"], row["amount_minor"], SOURCE,
+                "INSERT INTO installments (loan_id, seq, due_date, amount_minor,"
+                " principal_minor, interest_minor, currency, source, source_id,"
+                " exported_at, received_at, imported_at, data_updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?)",
+                (loan_id, seq, row["due_date"], row["amount_minor"],
+                 row.get("principal_minor", 0), row.get("interest_minor", 0), SOURCE,
                  inst_sid, provenance["exported_at"], provenance["received_at"],
                  provenance["imported_at"], data_updated_at),
             )
@@ -572,6 +458,7 @@ def _upsert_loan(conn: sqlite3.Connection, loan: dict, customer_id: int,
             conn, loan_id, amount,
             method=str(pay.get("method") or "ghostbook").strip() or "ghostbook",
             paid_at=pay_ts,
+            paid_on=pay_date,
             source=SOURCE,
             source_id=pay_sid,
             idempotency_key=idem,

@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">LedgerBook (Khata)</string>
-    <string name="title_activity_main">LedgerBook (Khata)</string>
+    <string name="app_name">GhostBook 2.5</string>
+    <string name="title_activity_main">GhostBook 2.5</string>
     <string name="package_name">com.ledgerbook.khata</string>
     <string name="custom_url_scheme">com.ledgerbook.khata</string>
 </resources>

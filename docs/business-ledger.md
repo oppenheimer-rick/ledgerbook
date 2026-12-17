@@ -40,7 +40,9 @@ the shared local model server. A live local LLM is opt-in.
 |---|---|
 | `business/money.py` | Exact money: integer minor units (paise), `Decimal` at boundaries, EMI in minor units, rate bps conversion |
 | `business/clock.py` | UTC wall-clock timestamps (`…Z`), configured timezone/business date (real local date or demo override), day-before reminder trigger calculation, schedule settings and data-freshness metadata |
-| `business/db.py` | v4 normalized schema, WAL/busy timeout, v1→v2→v3→v4 in-place migration, synthetic seed, CSV/real-data import with timestamped events, devices, khata/provenance/backup/mobile tables |
+| `business/db.py` | v5 normalized schema, WAL/busy timeout, v1→v2→v3→v4→v5 in-place migration (v5 adds `loans.closed_on`, instalment principal/interest breakdown, `payments.paid_on`), synthetic seed, CSV/real-data import with timestamped events, devices, khata/provenance/backup/mobile tables |
+| `business/schedule.py` | Shared GhostBook-compatible EMI/instalment math: flat/reducing/none rates, month/year units, monthly/weekly/daily schedules, skip-Sundays, principal/interest breakdown and flat-to-reducing annual equivalent |
+| `business/ghostbook.py` | GhostBook 2.5 owner-domain rules: business settings/PIN lock, parties & khata entries, loans, derived FIFO state, payments/charges, settle/waive/reopen, collections, reports, EMI calculator, messages/statements, backup/restore, LendDesk import, CSV export, wipe |
 | `business/phone.py` | Shared phone normalisation (`98765 43210` / `098765…` → `91…`) for import dedupe and Khata login |
 | `business/importer.py` | Idempotent GhostBook v2 backup importer: validation, raw snapshot, party/loan/instalment/payment/khata/charge mapping, provenance, event, freshness |
 | `business/mobile.py` | LedgerBook (Khata) signup/login, bearer sessions, operator-set PINs, demo-account provisioning and the signed-in read-only dashboard |
@@ -60,7 +62,7 @@ the shared local model server. A live local LLM is opt-in.
 | `business/api.py` | FastAPI routes, background worker lifespan, SSE, static control room and device page |
 | `business/ops.py` | Deterministic dashboard/seed/notify/debtor helpers shared by REPL and CLI |
 | `business/cli.py` | `python -m business …` |
-| `business/web/` | `index.html`, `styles.css`, `app.js` LedgerBook (Business) control room; `device.html`, `device.js` standalone simulated phone; `ghostbook.html` restyled LedgerBook (Khata) mobile app with login, dashboard, khata/loans views and backup upload; `ledgerbook-mark.svg` the shared open-ledger-with-verified-check logo used on every surface (sidebar, mobile brand bar, login hero, app bar, device pages, favicons) |
+| `business/web/` | `index.html`, `styles.css`, `app.js` LedgerBook (Business) control room; `device.html`, `device.js` standalone simulated phone; `ghostbook.html` restyled LedgerBook (Khata) mobile app with login, dashboard, khata/loans views and backup upload; `ghostbook25.html/css/js` GhostBook 2.5 mobile-first business-owner app (dark owner theme, async `/api/ghostbook/*` calls, hash router, sheets/dialogs, PIN keypad lock); `ledgerbook-mark.svg` the shared open-ledger-with-verified-check logo used on every surface (sidebar, mobile brand bar, login hero, app bar, device pages, favicons) |
 | `docs/hosting-free.md` | Free-only hosting: LAN demo, Cloudflare Quick Tunnel, Render free blueprint, Hugging Face Spaces Docker |
 
 ## Money and ledger rules
@@ -291,8 +293,21 @@ Control-room routes:
 - Devices: `GET /api/devices`, `GET /api/device/{token}/inbox`,
   `POST /api/device/{token}/payments` (honours `Idempotency-Key`, token scoped
   to that customer's loans)
-- Pages: `GET /` LedgerBook (Business) control room, `GET /mobile` (alias
-  `/app`) LedgerBook (Khata), `GET /device/{token}` simulated device inbox
+- GhostBook 2.5 owner API (all money in integer `*_minor` paise):
+  `GET /api/ghostbook/dashboard`, `/collections?days=`, `/report?range=&type=`,
+  `/settings`, `/parties?type=&q=`, `/parties/{id}`, `/loans?filter=&q=&customer_id=`,
+  `/loans/{id}`, `/payments/{id}/receipt`, `/backup`, `/export.csv?kind=loans|payments|khata`;
+  `POST /api/ghostbook/emi`, `/settings`, `/pin`, `/pin/verify`
+  (`401` on wrong PIN), `/parties`, `/parties/{id}/entries`,
+  `/loans`, `/loans/{id}/payments` (honours `Idempotency-Key`),
+  `/loans/{id}/charges`, `/loans/{id}/settle` (full/partial/waiver),
+  `/loans/{id}/reopen`, `/restore?mode=replace|merge` (GhostBook v2 backup or
+  LendDesk JSON), `/wipe`; `PATCH`/`DELETE` on parties, entries, loans and
+  `DELETE` on payments, charges and `/pin`. Writes emit `ghostbook.*` domain
+  events; backup excludes the app-lock PIN; restore replace clears the PIN.
+- Pages: `GET /` LedgerBook (Business) control room, `GET /ghostbook` (alias
+  `/owner`) GhostBook 2.5 owner app, `GET /mobile` (alias `/app`)
+  LedgerBook (Khata), `GET /device/{token}` simulated device inbox
 - Inspector: `GET /api/inspector/schema`, `GET /api/inspector/tables/{table}`
   (allowlist + limit/offset, no SQL from browser)
 - Agent: `POST /api/agent/runs` (202, background thread), `GET /api/agent/runs`,
@@ -493,7 +508,12 @@ worker loop, proposal approvals/rejections, the scripted model through the real
 `GenericAgentLoop`, v1 migration, v2→v3 column migration, CSV/real-data import
 with contacts/timestamps/freshness metadata, API compatibility + new routes
 (schedule and scheduled reminders), device token scoping, allowlisted inspector
-and demo-control guards.
+and demo-control guards, plus GhostBook 2.5 owner workflows: party/khata CRUD
+and delete cascade, loan schedules/state/payments/charges/settle/reopen,
+legacy instalment breakdown backfill, dashboard/collections/reports/EMI
+calculator and flat-to-reducing conversion, settings/PIN hashing and
+non-exposure, backup/restore replace+merge, LendDesk import phone/name
+matching and dedupe, CSV export and wipe.
 
 Full project suite (per `AGENTS.md` §8):
 
