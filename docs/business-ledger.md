@@ -407,21 +407,14 @@ Import behaviour, automatically on every import:
   reads the safe hint from `GET /api/config` (`demo_login`) and shows a
   **Use demo account** button on the sign-in screen.
 
-### Persistent database via Turso/libSQL (hosted)
+### Hosted demo storage
 
-Set `TURSO_DATABASE_URL` (libsql://…) and `TURSO_AUTH_TOKEN` and
-`business.db.connect()` uses the `libsql` driver in embedded-replica mode:
-ONE long-lived shared connection per process (never per-request), with a
-lock held only across write transactions (BEGIN→commit) and a sync on
-commit — reads stay on the local replica, so /health and page loads are
-local-speed while signups/loans/backups survive restarts/redeploys
-(Render free disk is ephemeral).  Per-request replica connects are an
-anti-pattern: each pays a network sync + schema check.
-SQL stays SQLite dialect — no Postgres adapter rewrite. With neither var set,
-behavior is plain local `sqlite3` (tests also run under `LEDGER_DB_DRIVER=libsql`
-local mode). `GET /api/config` exposes `db_backend` (`turso-libsql` /
-`libsql-local` / `sqlite-file`) without secrets. Create the DB with
-`turso db create ledgerbook` + `turso db tokens create ledgerbook`.
+The hosted demo uses one local SQLite file (`LEDGER_DB`, default
+`/tmp/opencode/ledger-live.sqlite3`) with no external database sync. On Render's
+free tier the filesystem is ephemeral, so the synthetic demo book and demo login
+are recreated automatically on restart/redeploy. This is intentional for the
+demo; real books need a persistent volume/backup or managed Postgres.
+`GET /api/config` reports `db_backend: "sqlite-file"`.
 
 ### Live demo / hosted deployment
 

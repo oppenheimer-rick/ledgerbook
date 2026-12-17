@@ -8,6 +8,7 @@ venv/
 .env
 *.log
 .DS_Store
+NOTES.md
 
 # Capacitor / Android build artifacts
 node_modules/
